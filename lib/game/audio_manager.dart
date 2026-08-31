@@ -1,13 +1,17 @@
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import '../services/settings_manager.dart';
 
 class AudioManager {
   static final AudioManager _instance = AudioManager._internal();
   factory AudioManager() => _instance;
 
   AudioManager._internal() {
+    // Sync initial state from SettingsManager
+    _isMusicEnabled = SettingsManager().isMusicEnabled;
+    _isSfxEnabled = SettingsManager().isSfxEnabled;
+
     // Set global context to allow mixing (prevents one sound from cutting off another)
-    // This solves the issue of background music stopping when sounds play.
     AudioPlayer.global.setAudioContext(
       AudioContext(
         android: AudioContextAndroid(
@@ -45,8 +49,9 @@ class AudioManager {
 
     // Safety check: if it's already playing, just ensure it's not paused
     if (_musicPlayer.state == PlayerState.playing &&
-        _currentMusicFile == fileName)
+        _currentMusicFile == fileName) {
       return;
+    }
 
     try {
       await _musicPlayer.setReleaseMode(ReleaseMode.loop);

@@ -1,40 +1,41 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/game_data.dart';
 import '../game/neon_gravity.dart';
 import '../game/orbital_strike.dart';
 import '../game/cyber_slice.dart';
 import '../game/cyber_stack.dart';
-import '../game/vector_void.dart';
 import '../game/pixel_pong.dart';
 import '../game/neon_snake.dart';
 import '../game/pulse_runner.dart';
 import '../game/hyper_tap.dart';
 import '../game/neon_bounce.dart';
-import '../game/audio_manager.dart';
+import '../providers/app_providers.dart';
 import '../services/auth_service.dart';
 import '../services/database_service.dart';
+import '../services/settings_manager.dart';
 
-class StudioHomeScreen extends StatefulWidget {
+class StudioHomeScreen extends ConsumerStatefulWidget {
   const StudioHomeScreen({super.key});
 
   @override
-  State<StudioHomeScreen> createState() => _StudioHomeScreenState();
+  ConsumerState<StudioHomeScreen> createState() => _StudioHomeScreenState();
 }
 
-class _StudioHomeScreenState extends State<StudioHomeScreen> {
+class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
   final AuthService _authService = AuthService();
   Map<String, int> localBestScores = {};
   StreamSubscription<User?>? _authSubscription;
+  String _selectedCategory = 'ALL';
 
   // ── Game widget cache ─────────────────────────────────────────────────────
-  // Game widgets are expensive to create and must not be re-instantiated on
-  // every stream update. We cache them and only rebuild when the UID changes.
   String? _cachedUid;
   List<GameMetadata>? _cachedGames;
 
@@ -46,80 +47,81 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
         id: 'neon_gravity',
         title: 'Neon Gravity',
         description: 'Defy gravity in a high-speed neon runner.',
-        icon: Icons.unfold_more,
+        icon: Icons.unfold_more_rounded,
         themeColor: Colors.cyanAccent,
+        category: 'Action',
         gameWidget: NeonGravityGame(uid: uid),
       ),
       GameMetadata(
         id: 'orbital',
         title: 'Orbital Strike',
         description: 'Defend the core from circular threats.',
-        icon: Icons.blur_circular,
+        icon: Icons.blur_circular_rounded,
         themeColor: Colors.pinkAccent,
+        category: 'Action',
         gameWidget: OrbitalStrikeGame(uid: uid),
       ),
       GameMetadata(
         id: 'pulse_dash',
         title: 'Cyber Slice',
         description: 'Slice the neon cores and avoid data bombs.',
-        icon: Icons.content_cut,
+        icon: Icons.content_cut_rounded,
         themeColor: Colors.cyanAccent,
+        category: 'Reflex',
         gameWidget: CyberSliceGame(uid: uid),
       ),
       GameMetadata(
         id: 'cyber_stack',
         title: 'Cyber Stack',
         description: 'Stack the blocks with perfect precision.',
-        icon: Icons.layers,
+        icon: Icons.layers_rounded,
         themeColor: Colors.purpleAccent,
+        category: 'Reflex',
         gameWidget: CyberStackGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'vector_void',
-        title: 'Vector Void',
-        description: 'Dodge the incoming geometric vectors.',
-        icon: Icons.change_history,
-        themeColor: Colors.greenAccent,
-        gameWidget: VectorVoidGame(uid: uid),
       ),
       GameMetadata(
         id: 'pixel_pong',
         title: 'Pixel Pong',
         description: 'Beat the AI paddle in neon-lit pong.',
-        icon: Icons.sports_tennis,
+        icon: Icons.sports_tennis_rounded,
         themeColor: Colors.yellowAccent,
+        category: 'Classic',
         gameWidget: PixelPongGame(uid: uid),
       ),
       GameMetadata(
         id: 'neon_snake',
         title: 'Neon Snake',
         description: 'Swipe to steer. Eat orbs, grow, survive.',
-        icon: Icons.linear_scale,
+        icon: Icons.linear_scale_rounded,
         themeColor: Colors.limeAccent,
+        category: 'Classic',
         gameWidget: NeonSnakeGame(uid: uid),
       ),
       GameMetadata(
         id: 'pulse_runner',
         title: 'Pulse Runner',
         description: 'Tap to jump and outrun the neon storm.',
-        icon: Icons.directions_run,
+        icon: Icons.directions_run_rounded,
         themeColor: Colors.orangeAccent,
+        category: 'Action',
         gameWidget: PulseRunnerGame(uid: uid),
       ),
       GameMetadata(
         id: 'hyper_tap',
         title: 'Hyper Tap',
         description: 'Tap the shrinking circles before they vanish.',
-        icon: Icons.touch_app,
+        icon: Icons.touch_app_rounded,
         themeColor: Colors.amberAccent,
+        category: 'Reflex',
         gameWidget: HyperTapGame(uid: uid),
       ),
       GameMetadata(
         id: 'neon_bounce',
         title: 'Neon Bounce',
         description: 'Break every neon brick with your paddle.',
-        icon: Icons.sports_basketball,
+        icon: Icons.sports_basketball_rounded,
         themeColor: Colors.deepPurpleAccent,
+        category: 'Classic',
         gameWidget: NeonBounceGame(uid: uid),
       ),
     ];
@@ -132,7 +134,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
     _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
       _loadUserScores(user);
     });
-    _autoSignIn(); // Call auto sign-in when the widget initializes
+    _autoSignIn();
   }
 
   @override
@@ -143,12 +145,10 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
 
   Future<void> _loadUserScores(User? user) async {
     final db = DatabaseService(uid: user?.uid);
-    
     if (user != null) {
-      await db.migrateGuestScores(); // Ensure migration on every login/refresh
+      await db.migrateGuestScores();
       await db.syncPendingScores();
     }
-    
     final cached = await db.getCachedBestScores();
     if (mounted) {
       setState(() {
@@ -159,10 +159,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
 
   void _autoSignIn() async {
     try {
-      // 1. Try to initialize and recover the unified session
       User? user = await _authService.initializeAuth();
-      
-      // 2. If no account is recovered, automatically open the sign-in box after frame
       if (user == null && mounted) {
         WidgetsBinding.instance.addPostFrameCallback((_) async {
           if (mounted) {
@@ -181,7 +178,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
     showDialog(
       context: context,
       barrierDismissible: true,
-      barrierColor: Colors.black.withAlpha(200),
+      barrierColor: Colors.black.withValues(alpha: 0.8),
       builder: (context) {
         return Center(
           child: Column(
@@ -203,7 +200,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
               Text(
                 'Tap anywhere or press back to cancel',
                 style: TextStyle(
-                  color: Colors.white.withAlpha(150),
+                  color: Colors.white.withValues(alpha: 0.6),
                   fontSize: 12,
                   decoration: TextDecoration.none,
                   fontFamily: 'monospace',
@@ -218,13 +215,11 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
     });
 
     try {
-      // 1.5 second delay to give user time to cancel
       await Future.delayed(const Duration(milliseconds: 1500));
-
       if (!isCanceled) {
         await _authService.signOut();
         if (mounted) {
-          Navigator.of(context).pop(); // Close the dialog
+          Navigator.of(context).pop();
         }
       }
     } catch (e) {
@@ -246,7 +241,144 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
     return merged;
   }
 
+  void _quickPlay(List<GameMetadata> games) {
+    if (games.isEmpty) return;
+    SettingsManager().triggerMediumHaptic();
+    final randomGame = games[Random().nextInt(games.length)];
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => randomGame.gameWidget),
+    );
+  }
+
+  void _showSettingsModal() {
+    SettingsManager().triggerLightHaptic();
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: const Color(0xFF13133A),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (context) => Consumer(
+        builder: (context, ref, _) {
+          final isMusic = ref.watch(musicEnabledProvider);
+          final isSfx = ref.watch(sfxEnabledProvider);
+          final isHaptics = ref.watch(hapticsEnabledProvider);
+          final graphics = ref.watch(graphicsQualityProvider);
+
+          return Padding(
+            padding: const EdgeInsets.all(24.0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Text(
+                      'STUDIO SETTINGS',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 3,
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded, color: Colors.white70),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                _buildSettingTile(
+                  icon: isMusic ? Icons.music_note_rounded : Icons.music_off_rounded,
+                  color: Colors.pinkAccent,
+                  title: 'Music Soundtrack',
+                  subtitle: isMusic ? 'ENABLED' : 'DISABLED',
+                  value: isMusic,
+                  onChanged: (v) => ref.read(musicEnabledProvider.notifier).set(v),
+                ),
+                _buildSettingTile(
+                  icon: isSfx ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                  color: Colors.cyanAccent,
+                  title: 'Sound Effects',
+                  subtitle: isSfx ? 'ENABLED' : 'DISABLED',
+                  value: isSfx,
+                  onChanged: (v) => ref.read(sfxEnabledProvider.notifier).set(v),
+                ),
+                _buildSettingTile(
+                  icon: isHaptics ? Icons.vibration_rounded : Icons.smartphone_rounded,
+                  color: Colors.tealAccent,
+                  title: 'Haptic Feedback',
+                  subtitle: isHaptics ? 'VIBRATIONS ON' : 'VIBRATIONS OFF',
+                  value: isHaptics,
+                  onChanged: (v) => ref.read(hapticsEnabledProvider.notifier).set(v),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.orangeAccent.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(Icons.speed_rounded, color: Colors.orangeAccent, size: 22),
+                  ),
+                  title: const Text('Graphics Quality', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+                  subtitle: Text(graphics.name.toUpperCase(), style: TextStyle(color: Colors.white.withValues(alpha: 0.5), fontSize: 12)),
+                  trailing: TextButton(
+                    onPressed: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    child: Text(
+                      'CHANGE',
+                      style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, letterSpacing: 1.5),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildSettingTile({
+    required IconData icon,
+    required Color color,
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      leading: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.15),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Icon(icon, color: color, size: 22),
+      ),
+      title: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+      subtitle: Text(subtitle, style: TextStyle(color: Colors.white.withValues(alpha: 0.5), fontSize: 12)),
+      trailing: Switch(
+        value: value,
+        activeThumbColor: color,
+        activeTrackColor: color.withValues(alpha: 0.3),
+        inactiveTrackColor: Colors.white10,
+        onChanged: (v) {
+          SettingsManager().triggerLightHaptic();
+          onChanged(v);
+        },
+      ),
+    );
+  }
+
   void _showLeaderboard(BuildContext context, GameMetadata game) {
+    SettingsManager().triggerLightHaptic();
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF13133A),
@@ -266,12 +398,14 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                   children: [
                     Icon(game.icon, color: game.themeColor),
                     const SizedBox(width: 10),
-                    Text(
-                      '${game.title} Leaderboard',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 20,
+                    Expanded(
+                      child: Text(
+                        '${game.title} Leaderboard',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 20,
+                        ),
                       ),
                     ),
                   ],
@@ -282,14 +416,14 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                     stream: DatabaseService.leaderboardStream(game.id),
                     builder: (context, snapshot) {
                       if (snapshot.connectionState == ConnectionState.waiting) {
-                        return const Center(child: CircularProgressIndicator());
+                        return const Center(child: CircularProgressIndicator(color: Colors.cyanAccent));
                       }
 
                       final docs = snapshot.data?.docs ?? [];
                       if (docs.isEmpty) {
                         return const Center(
                           child: Text(
-                            'No scores yet',
+                            'No scores logged yet. Be the first to rank!',
                             style: TextStyle(color: Colors.white70),
                           ),
                         );
@@ -299,8 +433,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                         itemCount: docs.length,
                         itemBuilder: (context, index) {
                           final row = docs[index].data();
-                          final name =
-                              (row['displayName'] as String?) ?? 'Player';
+                          final name = (row['displayName'] as String?) ?? 'Player';
                           final score = (row[game.id] as int?) ?? 0;
 
                           return Container(
@@ -310,18 +443,26 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                               vertical: 12,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.white.withAlpha(14),
+                              color: Colors.white.withValues(alpha: 0.06),
                               borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: index == 0
+                                    ? Colors.amberAccent.withValues(alpha: 0.6)
+                                    : Colors.white.withValues(alpha: 0.08),
+                              ),
                             ),
                             child: Row(
                               children: [
                                 SizedBox(
-                                  width: 34,
+                                  width: 38,
                                   child: Text(
-                                    '#${index + 1}',
+                                    index == 0
+                                        ? '👑'
+                                        : '#${index + 1}',
                                     style: TextStyle(
-                                      color: game.themeColor,
-                                      fontWeight: FontWeight.w700,
+                                      color: index == 0 ? Colors.amberAccent : game.themeColor,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: 14,
                                     ),
                                   ),
                                 ),
@@ -330,7 +471,10 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                                     name,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(color: Colors.white),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                                   ),
                                 ),
                                 Text(
@@ -338,6 +482,8 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                                   style: const TextStyle(
                                     color: Colors.white,
                                     fontWeight: FontWeight.bold,
+                                    fontSize: 16,
+                                    fontFamily: 'monospace',
                                   ),
                                 ),
                               ],
@@ -358,18 +504,19 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
 
   Widget _buildProfileHeader(User? user) {
     if (user == null) {
-      return ElevatedButton(
+      return ElevatedButton.icon(
         onPressed: () => _authService.signInWithGoogleMaster(context),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: Colors.white.withAlpha(20),
-          foregroundColor: Colors.white,
-          side: BorderSide(color: Colors.white.withAlpha(50)),
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        ),
-        child: const Text(
+        icon: const Icon(Icons.account_circle, size: 18),
+        label: const Text(
           'SIGN IN',
           style: TextStyle(letterSpacing: 1.5, fontWeight: FontWeight.bold),
+        ),
+        style: ElevatedButton.styleFrom(
+          backgroundColor: Colors.white.withValues(alpha: 0.1),
+          foregroundColor: Colors.white,
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         ),
       );
     }
@@ -383,7 +530,7 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
               Text(
                 'SYNCING...',
                 style: TextStyle(
-                  color: Colors.white.withAlpha(150),
+                  color: Colors.white.withValues(alpha: 0.6),
                   fontSize: 10,
                   letterSpacing: 2,
                 ),
@@ -401,7 +548,6 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
           );
         }
 
-        // Use the absolute latest user data after sync finishes
         final latestUser = FirebaseAuth.instance.currentUser ?? user;
 
         return Row(
@@ -412,50 +558,62 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
               crossAxisAlignment: CrossAxisAlignment.end,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  children: [
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          latestUser.displayName ?? 'Player',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 14,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        GestureDetector(
-                          onTap: _handleSignOut,
-                          child: Text(
-                            'SIGN OUT',
-                            style: TextStyle(
-                              color: Colors.white.withAlpha(150),
-                              fontSize: 10,
-                              letterSpacing: 1,
-                            ),
-                          ),
-                        ),
-                      ],
+                Text(
+                  latestUser.displayName ?? 'Player',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                GestureDetector(
+                  onTap: _handleSignOut,
+                  child: Text(
+                    'SIGN OUT',
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.6),
+                      fontSize: 10,
+                      letterSpacing: 1,
+                      fontWeight: FontWeight.bold,
                     ),
-                    const SizedBox(width: 12),
-                    CircleAvatar(
-                      radius: 20,
-                      backgroundColor: Colors.white10,
-                      backgroundImage: latestUser.photoURL != null
-                          ? NetworkImage(latestUser.photoURL!)
-                          : null,
-                      child: latestUser.photoURL == null ? const Icon(Icons.person, color: Colors.white54) : null,
-                    ),
-                  ],
+                  ),
                 ),
               ],
+            ),
+            const SizedBox(width: 10),
+            CircleAvatar(
+              radius: 18,
+              backgroundColor: Colors.white12,
+              backgroundImage: latestUser.photoURL != null
+                  ? NetworkImage(latestUser.photoURL!)
+                  : null,
+              child: latestUser.photoURL == null
+                  ? const Icon(Icons.person, color: Colors.white54, size: 20)
+                  : null,
             ),
           ],
         );
       },
     );
+  }
+
+  (String rankTitle, double progress, int nextTarget) _calculateCyberRank(int totalScore) {
+    if (totalScore < 50) {
+      return ('CYBER INITIATE', totalScore / 50.0, 50);
+    } else if (totalScore < 150) {
+      return ('NEON DRIFTER', (totalScore - 50) / 100.0, 150);
+    } else if (totalScore < 300) {
+      return ('GRID RUNNER', (totalScore - 150) / 150.0, 300);
+    } else if (totalScore < 500) {
+      return ('SYNTH OPERATOR', (totalScore - 300) / 200.0, 500);
+    } else if (totalScore < 800) {
+      return ('VECTOR STRIKER', (totalScore - 500) / 300.0, 800);
+    } else if (totalScore < 1200) {
+      return ('ARCADE OVERLORD', (totalScore - 800) / 400.0, 1200);
+    } else {
+      return ('CYBER GOD', 1.0, 1200);
+    }
   }
 
   @override
@@ -464,14 +622,6 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
       stream: _authService.user,
       builder: (context, authSnapshot) {
         final user = authSnapshot.data;
-        if (kDebugMode) {
-          if (user != null) {
-            debugPrint("StudioHomeScreen: Building UI for User: ${user.uid}");
-            debugPrint("StudioHomeScreen: User Data -> Name: ${user.displayName}, Photo: ${user.photoURL}");
-          } else {
-            debugPrint("StudioHomeScreen: Building UI for Guest Mode");
-          }
-        }
 
         return StreamBuilder<Map<String, dynamic>>(
           stream: DatabaseService(uid: user?.uid).userDataStream,
@@ -493,8 +643,14 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
             );
 
             final String? currentUid = user?.uid;
+            final List<GameMetadata> allGames = _getGames(currentUid);
 
-            final List<GameMetadata> games = _getGames(currentUid);
+            final filteredGames = _selectedCategory == 'ALL'
+                ? allGames
+                : allGames.where((g) => g.category.toUpperCase() == _selectedCategory).toList();
+
+            final int totalScore = bestScores.values.fold(0, (a, b) => a + b);
+            final (rankTitle, rankProgress, nextTarget) = _calculateCyberRank(totalScore);
 
             return Scaffold(
               body: Container(
@@ -503,9 +659,9 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                     colors: [
-                      Color(0xFF0D0D2B),
-                      Color(0xFF1A1A4A),
-                      Color(0xFF0D0D2B),
+                      Color(0xFF07071A),
+                      Color(0xFF12123B),
+                      Color(0xFF07071A),
                     ],
                   ),
                 ),
@@ -515,59 +671,200 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                       // Header
                       SliverToBoxAdapter(
                         child: Padding(
-                          padding: const EdgeInsets.all(24.0),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+                          child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                crossAxisAlignment: CrossAxisAlignment.center,
                                 children: [
-                                  Text(
+                                  Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
                                         'NEON ARCADE',
                                         style: TextStyle(
-                                          color: Colors.white.withAlpha(200),
-                                          fontSize: 14,
+                                          color: Colors.cyanAccent.withValues(alpha: 0.9),
+                                          fontSize: 12,
                                           letterSpacing: 4,
                                           fontWeight: FontWeight.bold,
                                         ),
-                                      )
-                                      .animate()
-                                      .fadeIn(duration: 600.ms)
-                                      .slideX(begin: -0.2),
-                                  const SizedBox(height: 8),
-                                  const Text(
+                                      ),
+                                      const SizedBox(height: 4),
+                                      const Text(
                                         'STUDIO',
                                         style: TextStyle(
                                           color: Colors.white,
-                                          fontSize: 42,
+                                          fontSize: 34,
                                           fontWeight: FontWeight.w900,
-                                          letterSpacing: -1,
+                                          letterSpacing: -0.5,
                                         ),
-                                      )
-                                      .animate()
-                                      .fadeIn(delay: 200.ms)
-                                      .slideX(begin: -0.1),
-                                  const SizedBox(height: 20),
-                                  Container(
-                                    height: 4,
-                                    width: 60,
-                                    decoration: BoxDecoration(
-                                      color: Colors.cyanAccent,
-                                      borderRadius: BorderRadius.circular(10),
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: Colors.cyanAccent.withAlpha(
-                                            150,
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    children: [
+                                      IconButton(
+                                        icon: const Icon(Icons.settings_rounded, color: Colors.white70),
+                                        onPressed: _showSettingsModal,
+                                        style: IconButton.styleFrom(
+                                          backgroundColor: Colors.white.withValues(alpha: 0.08),
+                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      _buildProfileHeader(user),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 20),
+
+                              // Cyber Rank & XP Progress Card
+                              Container(
+                                padding: const EdgeInsets.all(16),
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      Colors.cyanAccent.withValues(alpha: 0.15),
+                                      Colors.pinkAccent.withValues(alpha: 0.1),
+                                    ],
+                                  ),
+                                  borderRadius: BorderRadius.circular(18),
+                                  border: Border.all(
+                                    color: Colors.cyanAccent.withValues(alpha: 0.35),
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            const Icon(Icons.military_tech_rounded, color: Colors.cyanAccent, size: 22),
+                                            const SizedBox(width: 8),
+                                            Text(
+                                              rankTitle,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w900,
+                                                letterSpacing: 1.5,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        Text(
+                                          'TOTAL XP: $totalScore',
+                                          style: const TextStyle(
+                                            color: Colors.cyanAccent,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.bold,
+                                            fontFamily: 'monospace',
                                           ),
-                                          blurRadius: 10,
                                         ),
                                       ],
+                                    ),
+                                    const SizedBox(height: 12),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(6),
+                                      child: LinearProgressIndicator(
+                                        value: rankProgress.clamp(0.0, 1.0),
+                                        backgroundColor: Colors.white12,
+                                        valueColor: const AlwaysStoppedAnimation<Color>(Colors.cyanAccent),
+                                        minHeight: 6,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: Text(
+                                        totalScore >= 1200 ? 'MAX LEVEL REACHED' : 'NEXT TIER: $nextTarget XP',
+                                        style: TextStyle(
+                                          color: Colors.white.withValues(alpha: 0.5),
+                                          fontSize: 10,
+                                          letterSpacing: 1,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ).animate().fadeIn(duration: 400.ms).slideY(begin: 0.1),
+
+                              const SizedBox(height: 16),
+
+                              // Quick Play Button + Categories
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: ElevatedButton.icon(
+                                      onPressed: () => _quickPlay(allGames),
+                                      icon: const Icon(Icons.flash_on_rounded, color: Colors.black, size: 20),
+                                      label: const Text(
+                                        'QUICK PLAY',
+                                        style: TextStyle(
+                                          color: Colors.black,
+                                          fontWeight: FontWeight.w900,
+                                          letterSpacing: 1.5,
+                                        ),
+                                      ),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.cyanAccent,
+                                        padding: const EdgeInsets.symmetric(vertical: 14),
+                                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                                        elevation: 8,
+                                        shadowColor: Colors.cyanAccent.withValues(alpha: 0.5),
+                                      ),
                                     ),
                                   ),
                                 ],
                               ),
-                              _buildProfileHeader(user),
+
+                              const SizedBox(height: 16),
+
+                              // Category Tabs
+                              SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: ['ALL', 'ACTION', 'REFLEX', 'CLASSIC'].map((cat) {
+                                    final isSelected = _selectedCategory == cat;
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: FilterChip(
+                                        label: Text(
+                                          cat,
+                                          style: TextStyle(
+                                            color: isSelected ? Colors.cyanAccent : Colors.white60,
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 11,
+                                            letterSpacing: 1,
+                                          ),
+                                        ),
+                                        selected: isSelected,
+                                        onSelected: (_) {
+                                          SettingsManager().triggerLightHaptic();
+                                          setState(() => _selectedCategory = cat);
+                                        },
+                                        backgroundColor: Colors.white.withValues(alpha: 0.05),
+                                        selectedColor: Colors.cyanAccent.withValues(alpha: 0.2),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(10),
+                                          side: BorderSide(
+                                            color: isSelected
+                                                ? Colors.cyanAccent.withValues(alpha: 0.6)
+                                                : Colors.transparent,
+                                          ),
+                                        ),
+                                        showCheckmark: false,
+                                      ),
+                                    );
+                                  }).toList(),
+                                ),
+                              ),
                             ],
                           ),
                         ),
@@ -577,46 +874,46 @@ class _StudioHomeScreenState extends State<StudioHomeScreen> {
                       SliverPadding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 24,
-                          vertical: 10,
+                          vertical: 8,
                         ),
                         sliver: SliverGrid(
-                          gridDelegate:
-                              const SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: 2,
-                                mainAxisSpacing: 20,
-                                crossAxisSpacing: 20,
-                                childAspectRatio: 0.8,
-                              ),
+                          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 2,
+                            mainAxisSpacing: 16,
+                            crossAxisSpacing: 16,
+                            childAspectRatio: 0.82,
+                          ),
                           delegate: SliverChildBuilderDelegate((
                             context,
                             index,
                           ) {
-                            final game = games[index];
+                            final game = filteredGames[index];
                             final best = bestScores[game.id] ?? 0;
                             return GameCard(
-                                  game: game,
-                                  bestScore: best,
-                                  onLeaderboardTap: () {
-                                    _showLeaderboard(context, game);
-                                  },
-                                )
-                                .animate(delay: (100 * index).ms)
-                                .fadeIn(duration: 500.ms)
-                                .scaleXY(begin: 0.8, curve: Curves.easeOutBack);
-                          }, childCount: games.length),
+                              game: game,
+                              bestScore: best,
+                              onLeaderboardTap: () {
+                                _showLeaderboard(context, game);
+                              },
+                            )
+                                .animate(delay: (60 * index).ms)
+                                .fadeIn(duration: 400.ms)
+                                .scaleXY(begin: 0.9, curve: Curves.easeOut);
+                          }, childCount: filteredGames.length),
                         ),
                       ),
 
                       SliverToBoxAdapter(
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 40),
+                          padding: const EdgeInsets.symmetric(vertical: 32),
                           child: Center(
                             child: Text(
-                              'STAY TUNED FOR MORE GAMES',
+                              '⚡ NEON ARCADE STUDIO ⚡',
                               style: TextStyle(
-                                color: Colors.white.withAlpha(50),
-                                fontSize: 12,
-                                letterSpacing: 2,
+                                color: Colors.white.withValues(alpha: 0.3),
+                                fontSize: 11,
+                                letterSpacing: 3,
+                                fontWeight: FontWeight.bold,
                               ),
                             ),
                           ),
@@ -646,153 +943,199 @@ class GameCard extends StatelessWidget {
     required this.onLeaderboardTap,
   });
 
+  Widget _buildMedalBadge(MedalTier tier) {
+    if (tier == MedalTier.none) return const SizedBox.shrink();
+    String label;
+    Color color;
+    switch (tier) {
+      case MedalTier.bronze:
+        label = 'BRONZE';
+        color = const Color(0xFFCD7F32);
+        break;
+      case MedalTier.silver:
+        label = 'SILVER';
+        color = const Color(0xFFC0C0C0);
+        break;
+      case MedalTier.gold:
+        label = 'GOLD';
+        color = const Color(0xFFFFD700);
+        break;
+      case MedalTier.cyber:
+        label = 'CYBER';
+        color = Colors.cyanAccent;
+        break;
+      case MedalTier.none:
+        return const SizedBox.shrink();
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.15),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: color.withValues(alpha: 0.6), width: 1),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontSize: 9,
+          fontWeight: FontWeight.w900,
+          letterSpacing: 1,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: () {
-        Navigator.push(
-          context,
-          MaterialPageRoute(builder: (context) => game.gameWidget),
-        );
-      },
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          color: Colors.black.withAlpha(80),
-          border: Border.all(color: game.themeColor.withAlpha(120), width: 2),
-          boxShadow: [
-            BoxShadow(
-              color: game.themeColor.withAlpha(50),
-              blurRadius: 15,
-              spreadRadius: 2,
-            ),
-          ],
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Stack(
-          children: [
-            // Background neon glow
-            Positioned(
-              right: -30,
-              bottom: -30,
-              child: Container(
-                width: 120,
-                height: 120,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: game.themeColor.withAlpha(30),
-                  boxShadow: [
-                    BoxShadow(
-                      color: game.themeColor.withAlpha(60),
-                      blurRadius: 40,
-                      spreadRadius: 10,
-                    ),
-                  ],
+    final medal = game.getMedalTier(bestScore);
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () {
+          SettingsManager().triggerLightHaptic();
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (context) => game.gameWidget),
+          );
+        },
+        borderRadius: BorderRadius.circular(20),
+        splashColor: game.themeColor.withValues(alpha: 0.2),
+        highlightColor: game.themeColor.withValues(alpha: 0.1),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(20),
+            color: Colors.black.withValues(alpha: 0.5),
+            border: Border.all(color: game.themeColor.withValues(alpha: 0.45), width: 1.5),
+            boxShadow: [
+              BoxShadow(
+                color: game.themeColor.withValues(alpha: 0.15),
+                blurRadius: 14,
+                spreadRadius: 1,
+              ),
+            ],
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            children: [
+              // Background neon glow orb
+              Positioned(
+                right: -25,
+                bottom: -25,
+                child: Container(
+                  width: 100,
+                  height: 100,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: game.themeColor.withValues(alpha: 0.12),
+                  ),
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.all(16.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: game.themeColor.withAlpha(20),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: game.themeColor.withAlpha(100),
-                            width: 1,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: game.themeColor.withAlpha(40),
-                              blurRadius: 10,
-                            ),
-                          ],
-                        ),
-                        child: Icon(
-                          game.icon,
-                          color: game.themeColor,
-                          size: 28,
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: onLeaderboardTap,
-                        icon: Icon(
-                          Icons.emoji_events,
-                          color: game.themeColor,
-                          size: 24,
-                        ),
-                        style: IconButton.styleFrom(
-                          backgroundColor: game.themeColor.withAlpha(20),
-                          minimumSize: const Size(40, 40),
-                          padding: EdgeInsets.zero,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                            side: BorderSide(
-                              color: game.themeColor.withAlpha(50),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.end,
+              Padding(
+                padding: const EdgeInsets.all(14.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          game.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 18,
-                            fontWeight: FontWeight.bold,
-                            height: 1.1,
-                            shadows: [
-                              Shadow(color: game.themeColor, blurRadius: 10),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 8),
                         Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
+                          padding: const EdgeInsets.all(8),
                           decoration: BoxDecoration(
-                            color: game.themeColor.withAlpha(20),
-                            borderRadius: BorderRadius.circular(8),
+                            color: game.themeColor.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(12),
                             border: Border.all(
-                              color: game.themeColor.withAlpha(50),
+                              color: game.themeColor.withValues(alpha: 0.5),
+                              width: 1,
                             ),
                           ),
-                          child: Text(
-                            'BEST: $bestScore',
-                            style: TextStyle(
-                              color: game.themeColor,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w900,
-                              letterSpacing: 1,
+                          child: Icon(
+                            game.icon,
+                            color: game.themeColor,
+                            size: 24,
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: onLeaderboardTap,
+                          icon: Icon(
+                            Icons.emoji_events_rounded,
+                            color: game.themeColor,
+                            size: 20,
+                          ),
+                          style: IconButton.styleFrom(
+                            backgroundColor: game.themeColor.withValues(alpha: 0.1),
+                            minimumSize: const Size(34, 34),
+                            padding: EdgeInsets.zero,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                              side: BorderSide(
+                                color: game.themeColor.withValues(alpha: 0.3),
+                              ),
                             ),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          Text(
+                            game.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                              height: 1.1,
+                              shadows: [
+                                Shadow(color: game.themeColor, blurRadius: 8),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: game.themeColor.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(
+                                    color: game.themeColor.withValues(alpha: 0.3),
+                                  ),
+                                ),
+                                child: Text(
+                                  'BEST: $bestScore',
+                                  style: TextStyle(
+                                    color: game.themeColor,
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 0.5,
+                                  ),
+                                ),
+                              ),
+                              _buildMedalBadge(medal),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

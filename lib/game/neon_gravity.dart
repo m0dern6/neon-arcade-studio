@@ -19,7 +19,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
 
-  // ── Game state (mutated directly by _update; no setState needed per frame) ──
+  // ── Game state ────────────────────────────────────────────────────────────
   double playerY = 0;
   double playerTargetY = 1;
   double playerX = 50;
@@ -27,16 +27,17 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
   List<Obstacle> obstacles = [];
   double speed = 5.0;
   int _lastObstacleMs = 0;
+  int _bestScore = 0;
 
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
   double _screenHeight = 0;
 
-  // ── ValueNotifiers drive only the widgets that need to react ──────────────
   final ValueNotifier<int> _score = ValueNotifier(0);
   final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
   final ValueNotifier<bool> _isStarted = ValueNotifier(false);
   final ValueNotifier<bool> _isPaused = ValueNotifier(false);
+  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
 
   final Random random = Random();
 
@@ -55,12 +56,18 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
       vsync: this,
       duration: const Duration(milliseconds: 1000),
     )..addListener(_update);
+    _loadBestScore();
+  }
+
+  Future<void> _loadBestScore() async {
+    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('neon_gravity');
   }
 
   void _startGame() {
     _score.value = 0;
     _isGameOver.value = false;
     _isStarted.value = true;
+    _isNewBest.value = false;
     playerY = 1;
     playerTargetY = 1;
     obstacles = [];
@@ -68,6 +75,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
     speed = 5.0;
     _lastObstacleMs = DateTime.now().millisecondsSinceEpoch;
     AudioManager().playSfx('start.mp3');
+    SettingsManager().triggerLightHaptic();
     _controller.repeat();
   }
 
@@ -99,7 +107,12 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
       }
       return false;
     });
-    if (scored > 0) _score.value += scored;
+    if (scored > 0) {
+      _score.value += scored;
+      if (_score.value > _bestScore && _bestScore > 0) {
+        _isNewBest.value = true;
+      }
+    }
 
     // Spawn new obstacles
     final double spawnInterval = (1600 / (1 + (level * 0.25))).clamp(400, 2000);
@@ -137,8 +150,13 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
   void _gameOver() {
     _isGameOver.value = true;
     AudioManager().playSfx('gameover.mp3');
+    SettingsManager().triggerHeavyHaptic();
     _controller.stop();
     DatabaseService(uid: widget.uid).updateScore('neon_gravity', _score.value);
+    if (_score.value > _bestScore) {
+      _bestScore = _score.value;
+      _isNewBest.value = true;
+    }
   }
 
   void _onTap() {
@@ -148,6 +166,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
     } else {
       playerTargetY = -playerTargetY;
       AudioManager().playSfx('jump.mp3');
+      SettingsManager().triggerLightHaptic();
     }
   }
 
@@ -158,12 +177,16 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
     _isGameOver.dispose();
     _isStarted.dispose();
     _isPaused.dispose();
+    _isNewBest.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
+    final isMusicEnabled = ref.watch(musicEnabledProvider);
+    final isSfxEnabled = ref.watch(sfxEnabledProvider);
+    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return PopScope(
       canPop: _isGameOver.value || !_isStarted.value,
@@ -179,7 +202,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
           onTap: _onTap,
           child: Stack(
             children: [
-              // ── Game Canvas (repaints only on animation tick) ─────────────
+              // ── Game Canvas ───────────────────────────────────────────────
               AnimatedBuilder(
                 animation: _controller,
                 builder: (context, _) {
@@ -199,7 +222,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                 },
               ),
 
-              // ── Score (rebuilds only when score changes) ──────────────────
+              // ── Score ─────────────────────────────────────────────────────
               Positioned(
                 top: 60,
                 left: 0,
@@ -207,15 +230,44 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                 child: Center(
                   child: ValueListenableBuilder<int>(
                     valueListenable: _score,
-                    builder: (context, score, _) => Text(
-                      '$score',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 48,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'monospace',
-                        shadows: [Shadow(color: Colors.cyan, blurRadius: 10)],
-                      ),
+                    builder: (context, score, _) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$score',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 48,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                            shadows: [Shadow(color: Colors.cyan, blurRadius: 10)],
+                          ),
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: _isNewBest,
+                          builder: (context, isNew, _) {
+                            if (!isNew) return const SizedBox.shrink();
+                            return Container(
+                              margin: const EdgeInsets.only(top: 4),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.cyanAccent.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.cyanAccent),
+                              ),
+                              child: const Text(
+                                '★ NEW RECORD ★',
+                                style: TextStyle(
+                                  color: Colors.cyanAccent,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -233,14 +285,15 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 40, vertical: 30),
+                          margin: const EdgeInsets.symmetric(horizontal: 30),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF0D0D2B).withAlpha(220),
+                            color: const Color(0xFF0D0D2B).withValues(alpha: 0.9),
                             borderRadius: BorderRadius.circular(24),
                             border: Border.all(
                               color: (gameOver
                                       ? Colors.redAccent
                                       : Colors.cyanAccent)
-                                  .withAlpha(150),
+                                  .withValues(alpha: 0.8),
                               width: 2,
                             ),
                             boxShadow: [
@@ -248,7 +301,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                                 color: (gameOver
                                         ? Colors.redAccent
                                         : Colors.cyanAccent)
-                                    .withAlpha(40),
+                                    .withValues(alpha: 0.3),
                                 blurRadius: 30,
                                 spreadRadius: 2,
                               ),
@@ -280,26 +333,48 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                                 const SizedBox(height: 8),
                                 ValueListenableBuilder<int>(
                                   valueListenable: _score,
-                                  builder: (context, score, _) => Text(
-                                    'Score: $score',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 32,
-                                      fontWeight: FontWeight.bold,
-                                    ),
+                                  builder: (context, score, _) => Column(
+                                    children: [
+                                      Text(
+                                        'Score: $score',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 32,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      if (_bestScore > 0)
+                                        Text(
+                                          'Best: $_bestScore',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
                               ],
                               const SizedBox(height: 24),
-                              Text(
-                                gameOver
-                                    ? 'TAP TO RETRY'
-                                    : 'TAP TO INITIALIZE',
-                                style: TextStyle(
-                                  color: Colors.white.withAlpha(180),
-                                  fontSize: 14,
-                                  letterSpacing: 4,
-                                  fontWeight: FontWeight.w500,
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: (gameOver ? Colors.redAccent : Colors.cyanAccent)
+                                      .withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                      color: gameOver ? Colors.redAccent : Colors.cyanAccent),
+                                ),
+                                child: Text(
+                                  gameOver
+                                      ? 'TAP TO RETRY'
+                                      : 'TAP TO INITIALIZE',
+                                  style: TextStyle(
+                                    color: gameOver ? Colors.redAccent : Colors.cyanAccent,
+                                    fontSize: 14,
+                                    letterSpacing: 3,
+                                    fontWeight: FontWeight.w900,
+                                  ),
                                 ),
                               ),
                             ],
@@ -313,8 +388,8 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
 
               // ── Back Button ───────────────────────────────────────────────
               Positioned(
-                top: 50,
-                left: 20,
+                top: 48,
+                left: 16,
                 child: IconButton(
                   icon: const Icon(Icons.arrow_back_ios_new,
                       color: Colors.white),
@@ -328,6 +403,25 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                 ),
               ),
 
+              // ── Top-Right Pause Button ────────────────────────────────────
+              Positioned(
+                top: 48,
+                right: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      SettingsManager().triggerLightHaptic();
+                      _isPaused.value = true;
+                    }
+                  },
+                ),
+              ),
+
               // ── Pause overlay ─────────────────────────────────────────────
               ValueListenableBuilder<bool>(
                 valueListenable: _isPaused,
@@ -336,24 +430,13 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                   return PauseOverlay(
                     onResume: () => _isPaused.value = false,
                     onHome: () => Navigator.pop(context),
-                    onToggleMusic: () {
-                      final enabled = !AudioManager().isMusicEnabled;
-                      AudioManager().toggleMusic(enabled);
-                      ref
-                          .read(musicEnabledProvider.notifier)
-                          .setValue(enabled);
-                    },
-                    onToggleSfx: () {
-                      final enabled = !AudioManager().isSfxEnabled;
-                      AudioManager().toggleSfx(enabled);
-                      ref
-                          .read(sfxEnabledProvider.notifier)
-                          .setValue(enabled);
-                    },
-                    onToggleGraphics: () =>
-                        ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: ref.read(musicEnabledProvider),
-                    isSfxEnabled: ref.read(sfxEnabledProvider),
+                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
+                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
+                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
+                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    isMusicEnabled: isMusicEnabled,
+                    isSfxEnabled: isSfxEnabled,
+                    isHapticsEnabled: isHapticsEnabled,
                     graphicsQuality: graphicsQuality,
                   );
                 },
@@ -380,27 +463,6 @@ class NeonPainter extends CustomPainter {
   final List<Offset> trail;
   final double animationValue;
 
-  // ── Cached Paint objects ──────────────────────────────────────────────────
-  static final Paint _gridPaint = Paint()
-    ..color = Colors.cyan.withAlpha(20)
-    ..strokeWidth = 1;
-
-  static final Paint _laneCorePaint = Paint()
-    ..color = Colors.white.withAlpha(180)
-    ..strokeWidth = 1.5;
-
-  static final Paint _obsCoreStroke = Paint()
-    ..color = Colors.white.withAlpha(200)
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = 1.5;
-
-  static final Paint _playerBodyPaint = Paint()..color = Colors.cyanAccent;
-  static final Paint _playerCorePaint = Paint()..color = Colors.white;
-
-  static final Paint _speedLinePaint = Paint()
-    ..color = Colors.white.withAlpha(40)
-    ..strokeWidth = 1.2;
-
   NeonPainter({
     required this.playerY,
     required this.playerX,
@@ -414,23 +476,30 @@ class NeonPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final centerY = size.height / 2;
     const laneOffset = 80.0;
-    // Use animationValue to drive time-based effects without DateTime allocation.
     final double time = animationValue * 1000;
 
     // ── 0. Moving Grid Background ─────────────────────────────────────────
+    final gridPaint = Paint()
+      ..color = Colors.cyan.withValues(alpha: 0.08)
+      ..strokeWidth = 1;
+
     final double offsetX = (time * 0.1) % 40;
     for (double x = -offsetX; x < size.width; x += 40) {
-      canvas.drawLine(Offset(x, 0), Offset(x, size.height), _gridPaint);
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
     }
     for (double y = 0; y < size.height; y += 40) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), _gridPaint);
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
     }
 
     // ── 1. Lane Glow / Core Lines ─────────────────────────────────────────
     final laneGlowPaint = Paint()
-      ..color = Colors.cyan.withAlpha(100)
+      ..color = Colors.cyan.withValues(alpha: 0.4)
       ..strokeWidth = 4
       ..style = PaintingStyle.stroke;
+
+    final laneCorePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.7)
+      ..strokeWidth = 1.5;
 
     if (graphicsQuality != GraphicsQuality.low) {
       laneGlowPaint.maskFilter = MaskFilter.blur(
@@ -439,7 +508,7 @@ class NeonPainter extends CustomPainter {
       );
       if (graphicsQuality == GraphicsQuality.high) {
         final broadGlow = Paint()
-          ..color = Colors.cyan.withAlpha(40)
+          ..color = Colors.cyan.withValues(alpha: 0.15)
           ..strokeWidth = 12
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12);
         canvas.drawLine(Offset(0, centerY - laneOffset - 20),
@@ -452,16 +521,21 @@ class NeonPainter extends CustomPainter {
     canvas.drawLine(Offset(0, centerY - laneOffset - 20),
         Offset(size.width, centerY - laneOffset - 20), laneGlowPaint);
     canvas.drawLine(Offset(0, centerY - laneOffset - 20),
-        Offset(size.width, centerY - laneOffset - 20), _laneCorePaint);
+        Offset(size.width, centerY - laneOffset - 20), laneCorePaint);
     canvas.drawLine(Offset(0, centerY + laneOffset + 20),
         Offset(size.width, centerY + laneOffset + 20), laneGlowPaint);
     canvas.drawLine(Offset(0, centerY + laneOffset + 20),
-        Offset(size.width, centerY + laneOffset + 20), _laneCorePaint);
+        Offset(size.width, centerY + laneOffset + 20), laneCorePaint);
 
     // ── 2. Obstacles ──────────────────────────────────────────────────────
     final obsPaint = Paint()
       ..color = Colors.redAccent
       ..style = PaintingStyle.fill;
+
+    final obsCoreStroke = Paint()
+      ..color = Colors.white.withValues(alpha: 0.8)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5;
 
     if (graphicsQuality != GraphicsQuality.low) {
       obsPaint.maskFilter = MaskFilter.blur(
@@ -484,13 +558,13 @@ class NeonPainter extends CustomPainter {
       }
       path.close();
       canvas.drawPath(path, obsPaint);
-      canvas.drawPath(path, _obsCoreStroke);
+      canvas.drawPath(path, obsCoreStroke);
 
       if (graphicsQuality == GraphicsQuality.high) {
         canvas.drawPath(
           path,
           Paint()
-            ..color = Colors.red.withAlpha(60)
+            ..color = Colors.red.withValues(alpha: 0.25)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 10
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
@@ -506,7 +580,7 @@ class NeonPainter extends CustomPainter {
           trail[i],
           15.0 * (1.0 - (i / trail.length)),
           Paint()
-            ..color = Colors.cyanAccent.withOpacity(opacity)
+            ..color = Colors.cyanAccent.withValues(alpha: opacity)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 5),
         );
       }
@@ -521,7 +595,7 @@ class NeonPainter extends CustomPainter {
       canvas.drawRRect(
         RRect.fromRectAndRadius(playerRect.inflate(4), const Radius.circular(8)),
         Paint()
-          ..color = Colors.cyanAccent.withAlpha(80)
+          ..color = Colors.cyanAccent.withValues(alpha: 0.3)
           ..maskFilter = MaskFilter.blur(BlurStyle.normal,
               graphicsQuality == GraphicsQuality.high ? 15 : 8),
       );
@@ -529,18 +603,22 @@ class NeonPainter extends CustomPainter {
 
     canvas.drawRRect(
         RRect.fromRectAndRadius(playerRect, const Radius.circular(6)),
-        _playerBodyPaint);
+        Paint()..color = Colors.cyanAccent);
     canvas.drawRRect(
         RRect.fromRectAndRadius(playerRect.deflate(6), const Radius.circular(4)),
-        _playerCorePaint);
+        Paint()..color = Colors.white);
 
     // ── 5. Speed Lines ────────────────────────────────────────────────────
+    final speedLinePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.15)
+      ..strokeWidth = 1.2;
+
     for (int i = 0; i < 8; i++) {
       final double lx = (time * 0.4 + i * 200) % size.width;
       final double ly =
           (i * size.height / 8 + (sin(time * 0.001 + i) * 20)) % size.height;
       canvas.drawLine(Offset(size.width - lx, ly),
-          Offset(size.width - lx - 40, ly), _speedLinePaint);
+          Offset(size.width - lx - 40, ly), speedLinePaint);
     }
   }
 

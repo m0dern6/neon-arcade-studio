@@ -39,12 +39,14 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
   List<List<bool>> _bricks = [];
   double _ballSpeed = 6.0;
   int _currentLevel = 1;
+  int _bestScore = 0;
 
   final ValueNotifier<int> _score = ValueNotifier(0);
   final ValueNotifier<int> _levelNotifier = ValueNotifier(1);
   final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
   final ValueNotifier<bool> _isStarted = ValueNotifier(false);
   final ValueNotifier<bool> _isPaused = ValueNotifier(false);
+  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
 
   double get _paddleTopY => _screenHeight - 80;
 
@@ -63,6 +65,11 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
       vsync: this,
       duration: const Duration(milliseconds: 1000),
     )..addListener(_update);
+    _loadBestScore();
+  }
+
+  Future<void> _loadBestScore() async {
+    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('neon_bounce');
   }
 
   // ── Level layouts (8 columns each) ───────────────────────────────────────
@@ -71,14 +78,14 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
 
   static List<List<bool>> _levelLayout(int level) {
     switch (level) {
-      case 1: // Classic full rows
+      case 1:
         return [
           _row('11111111'),
           _row('11111111'),
           _row('11111111'),
           _row('11111111'),
         ];
-      case 2: // Pyramid (builds from bottom)
+      case 2:
         return [
           _row('00011000'),
           _row('00111100'),
@@ -87,7 +94,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('01111110'),
           _row('00111100'),
         ];
-      case 3: // Inverted V / triangle
+      case 3:
         return [
           _row('11111111'),
           _row('01111110'),
@@ -97,7 +104,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('01111110'),
           _row('11111111'),
         ];
-      case 4: // Plus / cross shape
+      case 4:
         return [
           _row('00011000'),
           _row('00011000'),
@@ -108,7 +115,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('00011000'),
           _row('00011000'),
         ];
-      case 5: // Checkerboard
+      case 5:
         return [
           _row('10101010'),
           _row('01010101'),
@@ -117,7 +124,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('10101010'),
           _row('01010101'),
         ];
-      case 6: // Hollow frame with inner diamond
+      case 6:
         return [
           _row('11111111'),
           _row('10000001'),
@@ -127,7 +134,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('10000001'),
           _row('11111111'),
         ];
-      case 7: // Diagonal stripes
+      case 7:
         return [
           _row('10000001'),
           _row('11000011'),
@@ -138,7 +145,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('11000011'),
           _row('10000001'),
         ];
-      case 8: // Hourglass
+      case 8:
         return [
           _row('11111111'),
           _row('01111110'),
@@ -149,7 +156,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('01111110'),
           _row('11111111'),
         ];
-      case 9: // Zigzag cascade
+      case 9:
         return [
           _row('11100000'),
           _row('01110000'),
@@ -161,7 +168,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
           _row('00011100'),
           _row('00111000'),
         ];
-      default: // Level 10+: Dense maze
+      default:
         return [
           _row('11111111'),
           _row('10110101'),
@@ -188,6 +195,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
     _levelNotifier.value = 1;
     _isGameOver.value = false;
     _isStarted.value = true;
+    _isNewBest.value = false;
     _ballSpeed = 6.0;
     _paddleX = _screenWidth / 2;
     _ballPos = Offset(_screenWidth / 2, _screenHeight / 2);
@@ -195,6 +203,7 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
     _ballVel = Offset(cos(angle) * _ballSpeed, sin(angle) * _ballSpeed);
     _initBricks();
     AudioManager().playSfx('start.mp3');
+    SettingsManager().triggerLightHaptic();
     _controller.repeat();
   }
 
@@ -206,9 +215,10 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
     final angle = -pi / 2 + (Random().nextDouble() - 0.5) * 0.6;
     _ballVel = Offset(cos(angle) * _ballSpeed, sin(angle) * _ballSpeed);
     _initBricks();
+    AudioManager().playSfx('start.mp3');
+    SettingsManager().triggerMediumHaptic();
   }
 
-  // Returns the next level number, cycling from 10 back to 1.
   static int _nextLevel(int current) => (current % _totalLevels) + 1;
 
   void _update() {
@@ -243,6 +253,8 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
       final angle = -pi / 2 + hitOffset * (pi / 3);
       _ballVel = Offset(cos(angle) * _ballSpeed, sin(angle) * _ballSpeed);
       _ballPos = Offset(_ballPos.dx, paddleTop - _ballRadius - 1);
+      AudioManager().playSfx('hit.mp3');
+      SettingsManager().triggerLightHaptic();
     }
 
     // Brick collisions
@@ -258,6 +270,11 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
         if (bRect.inflate(_ballRadius).contains(_ballPos)) {
           _bricks[row][col] = false;
           _score.value += 10;
+          if (_score.value > _bestScore && _bestScore > 0) {
+            _isNewBest.value = true;
+          }
+          AudioManager().playSfx('hit.mp3');
+          SettingsManager().triggerLightHaptic();
           hitAny = true;
 
           // Reflect on the dominant axis
@@ -288,8 +305,13 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
   void _gameOver() {
     _isGameOver.value = true;
     AudioManager().playSfx('gameover.mp3');
+    SettingsManager().triggerHeavyHaptic();
     _controller.stop();
     DatabaseService(uid: widget.uid).updateScore('neon_bounce', _score.value);
+    if (_score.value > _bestScore) {
+      _bestScore = _score.value;
+      _isNewBest.value = true;
+    }
   }
 
   @override
@@ -300,18 +322,24 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
     _isGameOver.dispose();
     _isStarted.dispose();
     _isPaused.dispose();
+    _isNewBest.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
+    final isMusicEnabled = ref.watch(musicEnabledProvider);
+    final isSfxEnabled = ref.watch(sfxEnabledProvider);
+    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return PopScope(
       canPop: _isGameOver.value || !_isStarted.value,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) _isPaused.value = true;
+        if (_isStarted.value && !_isGameOver.value) {
+          _isPaused.value = true;
+        }
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
@@ -354,44 +382,73 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
                 top: 60,
                 left: 0,
                 right: 0,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.baseline,
-                  textBaseline: TextBaseline.alphabetic,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    ValueListenableBuilder<int>(
-                      valueListenable: _score,
-                      builder: (context, score, _) => Text(
-                        '$score',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 48,
-                          fontWeight: FontWeight.bold,
-                          fontFamily: 'monospace',
-                          shadows: [
-                            Shadow(
-                                color: Colors.deepPurpleAccent,
-                                blurRadius: 15)
-                          ],
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        ValueListenableBuilder<int>(
+                          valueListenable: _score,
+                          builder: (context, score, _) => Text(
+                            '$score',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 48,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'monospace',
+                              shadows: [
+                                Shadow(
+                                    color: Colors.deepPurpleAccent,
+                                    blurRadius: 15)
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
+                        const SizedBox(width: 16),
+                        ValueListenableBuilder<int>(
+                          valueListenable: _levelNotifier,
+                          builder: (context, level, _) => Text(
+                            'LVL $level',
+                            style: const TextStyle(
+                              color: Colors.deepPurpleAccent,
+                              fontSize: 22,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'monospace',
+                              shadows: [
+                                Shadow(
+                                    color: Colors.purpleAccent, blurRadius: 10)
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 16),
-                    ValueListenableBuilder<int>(
-                      valueListenable: _levelNotifier,
-                      builder: (context, level, _) => Text(
-                        'LVL $level',
-                        style: const TextStyle(
-                          color: Colors.deepPurpleAccent,
-                          fontSize: 22,
-                          fontWeight: FontWeight.bold,
-                          fontFamily: 'monospace',
-                          shadows: [
-                            Shadow(
-                                color: Colors.purpleAccent, blurRadius: 10)
-                          ],
-                        ),
-                      ),
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _isNewBest,
+                      builder: (context, isNew, _) {
+                        if (!isNew) return const SizedBox.shrink();
+                        return Container(
+                          margin: const EdgeInsets.only(top: 4),
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.purpleAccent.withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.purpleAccent),
+                          ),
+                          child: const Text(
+                            '★ NEW RECORD ★',
+                            style: TextStyle(
+                              color: Colors.purpleAccent,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 2,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -408,12 +465,20 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
                       return Center(
                         child: Container(
                           padding: const EdgeInsets.all(30),
+                          margin: const EdgeInsets.symmetric(horizontal: 30),
                           decoration: BoxDecoration(
-                            color: Colors.black.withAlpha(200),
-                            borderRadius: BorderRadius.circular(20),
+                            color: Colors.black.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(24),
                             border: Border.all(
-                                color: Colors.deepPurpleAccent.withAlpha(100),
-                                width: 2),
+                              color: Colors.deepPurpleAccent.withValues(alpha: 0.8),
+                              width: 2,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.deepPurpleAccent.withValues(alpha: 0.3),
+                                blurRadius: 20,
+                              ),
+                            ],
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -424,41 +489,61 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
                                   color: Colors.deepPurpleAccent,
                                   fontSize: 28,
                                   fontWeight: FontWeight.bold,
-                                  letterSpacing: 2,
+                                  letterSpacing: 3,
                                 ),
                               ),
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
                                   valueListenable: _score,
-                                  builder: (context, score, _) => Text(
-                                    'Score: $score',
-                                    style: const TextStyle(
-                                        color: Colors.white, fontSize: 20),
+                                  builder: (context, score, _) => Column(
+                                    children: [
+                                      Text(
+                                        'Score: $score',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      if (_bestScore > 0)
+                                        Text(
+                                          'Best: $_bestScore',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
-                              const SizedBox(height: 8),
-                              if (!gameOver)
-                                const Text(
-                                  '10 unique levels — shapes change\nevery time you clear the bricks!',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      color: Colors.white60, fontSize: 13),
-                                ),
-                              const SizedBox(height: 12),
+                              const SizedBox(height: 20),
                               const Text(
-                                'Drag left/right to move the paddle.\nBreak all the neon bricks!',
+                                'Drag left/right to move the paddle.\nBreak all the neon cyber bricks!',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
-                                    color: Colors.white70, fontSize: 14),
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                  height: 1.4,
+                                ),
                               ),
-                              const SizedBox(height: 20),
-                              Text(
-                                gameOver ? 'TAP TO RETRY' : 'TAP TO START',
-                                style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold),
+                              const SizedBox(height: 24),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: Colors.deepPurpleAccent.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.deepPurpleAccent),
+                                ),
+                                child: Text(
+                                  gameOver ? 'TAP TO RETRY' : 'TAP TO START',
+                                  style: const TextStyle(
+                                    color: Colors.deepPurpleAccent,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 2,
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -471,16 +556,34 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
 
               // ── Back Button ───────────────────────────────────────────────
               Positioned(
-                top: 50,
-                left: 20,
+                top: 48,
+                left: 16,
                 child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new,
-                      color: Colors.white),
+                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
                   onPressed: () {
                     if (_isStarted.value && !_isGameOver.value) {
                       _isPaused.value = true;
                     } else {
                       Navigator.pop(context);
+                    }
+                  },
+                ),
+              ),
+
+              // ── Top-Right Pause Button ────────────────────────────────────
+              Positioned(
+                top: 48,
+                right: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      SettingsManager().triggerLightHaptic();
+                      _isPaused.value = true;
                     }
                   },
                 ),
@@ -494,22 +597,13 @@ class _NeonBounceGameState extends ConsumerState<NeonBounceGame>
                   return PauseOverlay(
                     onResume: () => _isPaused.value = false,
                     onHome: () => Navigator.pop(context),
-                    onToggleMusic: () {
-                      final enabled = !AudioManager().isMusicEnabled;
-                      AudioManager().toggleMusic(enabled);
-                      ref
-                          .read(musicEnabledProvider.notifier)
-                          .setValue(enabled);
-                    },
-                    onToggleSfx: () {
-                      final enabled = !AudioManager().isSfxEnabled;
-                      AudioManager().toggleSfx(enabled);
-                      ref.read(sfxEnabledProvider.notifier).setValue(enabled);
-                    },
-                    onToggleGraphics: () =>
-                        ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: ref.read(musicEnabledProvider),
-                    isSfxEnabled: ref.read(sfxEnabledProvider),
+                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
+                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
+                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
+                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    isMusicEnabled: isMusicEnabled,
+                    isSfxEnabled: isSfxEnabled,
+                    isHapticsEnabled: isHapticsEnabled,
                     graphicsQuality: graphicsQuality,
                   );
                 },
@@ -538,7 +632,6 @@ class BouncePainter extends CustomPainter {
   static const double _brickOffsetY = 120;
   static const int _brickCols = 8;
 
-  // Brick colour palette cycles per row
   static const List<Color> _brickColors = [
     Colors.redAccent,
     Colors.orangeAccent,
@@ -615,7 +708,7 @@ class BouncePainter extends CustomPainter {
         ballPos,
         _ballRadius + 6,
         Paint()
-          ..color = Colors.purpleAccent.withAlpha(80)
+          ..color = Colors.purpleAccent.withValues(alpha: 0.3)
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 15),
       );
     }

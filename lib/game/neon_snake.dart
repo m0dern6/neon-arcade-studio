@@ -20,29 +20,31 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
   late AnimationController _controller;
 
   // ── Grid dimensions ───────────────────────────────────────────────────────
-  static const int _cols = 20;
-  static const int _rows = 32;
+  static const int _cols = 18;
+  static const int _rows = 24;
 
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
   double _screenHeight = 0;
-  double _cellSize = 0;
 
   // ── Game state ────────────────────────────────────────────────────────────
   List<Point<int>> _snake = [];
-  Point<int> _food = const Point(10, 10);
+  List<Point<int>> _prevSnake = [];
   Point<int> _direction = const Point(1, 0);
   Point<int> _nextDirection = const Point(1, 0);
+  Point<int> _prevDirection = const Point(1, 0);
+  Point<int> _food = const Point(9, 12);
   int _lastMoveMs = 0;
-  int _moveInterval = 200; // ms between grid steps
-
-  // Smooth interpolation: fraction (0-1) between the last step and the next
+  int _moveInterval = 160;
   double _stepFraction = 0.0;
+  int _bestScore = 0;
+  Offset _dragAccumulator = Offset.zero;
 
   final ValueNotifier<int> _score = ValueNotifier(0);
   final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
   final ValueNotifier<bool> _isStarted = ValueNotifier(false);
   final ValueNotifier<bool> _isPaused = ValueNotifier(false);
+  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
 
   final Random _random = Random();
 
@@ -52,7 +54,6 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
     final size = MediaQuery.of(context).size;
     _screenWidth = size.width;
     _screenHeight = size.height;
-    _cellSize = min(_screenWidth / _cols, _screenHeight / _rows);
   }
 
   @override
@@ -62,20 +63,30 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
       vsync: this,
       duration: const Duration(milliseconds: 1000),
     )..addListener(_update);
+    _loadBestScore();
+  }
+
+  Future<void> _loadBestScore() async {
+    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('neon_snake');
   }
 
   void _startGame() {
     _score.value = 0;
     _isGameOver.value = false;
     _isStarted.value = true;
-    _snake = [const Point(10, 16), const Point(9, 16), const Point(8, 16)];
+    _isNewBest.value = false;
+    _snake = [const Point(9, 12), const Point(8, 12), const Point(7, 12)];
+    _prevSnake = List.from(_snake);
     _direction = const Point(1, 0);
     _nextDirection = const Point(1, 0);
-    _moveInterval = 200;
+    _prevDirection = const Point(1, 0);
+    _moveInterval = 160;
     _stepFraction = 0.0;
+    _dragAccumulator = Offset.zero;
     _spawnFood();
     _lastMoveMs = DateTime.now().millisecondsSinceEpoch;
     AudioManager().playSfx('start.mp3');
+    SettingsManager().triggerLightHaptic();
     _controller.repeat();
   }
 
@@ -93,24 +104,29 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     final int elapsed = nowMs - _lastMoveMs;
 
-    // Update smooth interpolation fraction (drives animation between steps)
     _stepFraction = (elapsed / _moveInterval).clamp(0.0, 1.0);
 
-    if (elapsed < _moveInterval) return; // not yet time for next grid step
+    if (elapsed < _moveInterval) return;
+
     _lastMoveMs = nowMs;
     _stepFraction = 0.0;
+    _prevSnake = List.from(_snake);
+    _prevDirection = _direction;
 
-    // Apply queued direction (prevent 180° reversal)
+    // Apply queued direction
     if (_nextDirection.x + _direction.x != 0 ||
         _nextDirection.y + _direction.y != 0) {
       _direction = _nextDirection;
     }
 
     final head = _snake.first;
-    final newHead = Point(
-      (head.x + _direction.x + _cols) % _cols,
-      (head.y + _direction.y + _rows) % _rows,
-    );
+    final newHead = Point(head.x + _direction.x, head.y + _direction.y);
+
+    // Wall collision (fixed boundary)
+    if (newHead.x < 0 || newHead.x >= _cols || newHead.y < 0 || newHead.y >= _rows) {
+      _gameOver();
+      return;
+    }
 
     // Self-collision
     if (_snake.contains(newHead)) {
@@ -122,21 +138,34 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
 
     if (newHead == _food) {
       _score.value += 10;
-      _moveInterval = (_moveInterval - 3).clamp(80, 200);
+      if (_score.value > _bestScore && _bestScore > 0) {
+        _isNewBest.value = true;
+      }
+      AudioManager().playSfx('hit.mp3');
+      SettingsManager().triggerLightHaptic();
+      _moveInterval = (_moveInterval - 2).clamp(85, 160);
       _spawnFood();
     } else {
       _snake.removeLast();
     }
   }
 
-  void _handleSwipe(DragUpdateDetails details) {
+  void _onPanStart(DragStartDetails _) {
+    _dragAccumulator = Offset.zero;
+  }
+
+  void _onPanUpdate(DragUpdateDetails details) {
     if (!_isStarted.value || _isGameOver.value || _isPaused.value) return;
-    final dx = details.delta.dx;
-    final dy = details.delta.dy;
-    if (dx.abs() > dy.abs()) {
-      _setDirection(dx > 0 ? const Point(1, 0) : const Point(-1, 0));
-    } else {
-      _setDirection(dy > 0 ? const Point(0, 1) : const Point(0, -1));
+    _dragAccumulator += details.delta;
+
+    const double threshold = 18.0;
+    if (_dragAccumulator.dx.abs() >= threshold || _dragAccumulator.dy.abs() >= threshold) {
+      if (_dragAccumulator.dx.abs() > _dragAccumulator.dy.abs()) {
+        _setDirection(_dragAccumulator.dx > 0 ? const Point(1, 0) : const Point(-1, 0));
+      } else {
+        _setDirection(_dragAccumulator.dy > 0 ? const Point(0, 1) : const Point(0, -1));
+      }
+      _dragAccumulator = Offset.zero;
     }
   }
 
@@ -146,13 +175,19 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
       return;
     }
     _nextDirection = direction;
+    SettingsManager().triggerLightHaptic();
   }
 
   void _gameOver() {
     _isGameOver.value = true;
     AudioManager().playSfx('gameover.mp3');
+    SettingsManager().triggerHeavyHaptic();
     _controller.stop();
     DatabaseService(uid: widget.uid).updateScore('neon_snake', _score.value);
+    if (_score.value > _bestScore) {
+      _bestScore = _score.value;
+      _isNewBest.value = true;
+    }
   }
 
   @override
@@ -162,200 +197,321 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
     _isGameOver.dispose();
     _isStarted.dispose();
     _isPaused.dispose();
+    _isNewBest.dispose();
     super.dispose();
+  }
+
+  Widget _buildDpadButton(IconData icon, Point<int> dir) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: () => _setDirection(dir),
+        borderRadius: BorderRadius.circular(16),
+        splashColor: Colors.limeAccent.withValues(alpha: 0.3),
+        highlightColor: Colors.limeAccent.withValues(alpha: 0.15),
+        child: Container(
+          width: 50,
+          height: 50,
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.5),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: Colors.limeAccent.withValues(alpha: 0.45),
+              width: 1.5,
+            ),
+          ),
+          child: Icon(icon, color: Colors.limeAccent, size: 28),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
+    final isMusicEnabled = ref.watch(musicEnabledProvider);
+    final isSfxEnabled = ref.watch(sfxEnabledProvider);
+    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return PopScope(
       canPop: _isGameOver.value || !_isStarted.value,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) _isPaused.value = true;
+        if (_isStarted.value && !_isGameOver.value) {
+          _isPaused.value = true;
+        }
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
-          onPanUpdate: _handleSwipe,
+          behavior: HitTestBehavior.opaque,
+          onPanStart: _onPanStart,
+          onPanUpdate: _onPanUpdate,
           onTapDown: (_) {
-            if (_isPaused.value) return;
             if (!_isStarted.value || _isGameOver.value) _startGame();
           },
-          child: Padding(
-            padding: EdgeInsets.only(
-              top: MediaQuery.of(context).viewPadding.top,
-            ),
-            child: Stack(
-              children: [
-                // ── Game Canvas ───────────────────────────────────────────────
-                AnimatedBuilder(
-                  animation: _controller,
-                  builder: (context, _) {
-                    return RepaintBoundary(
-                      child: CustomPaint(
-                        painter: SnakePainter(
-                          snake: _snake,
-                          food: _food,
-                          cellSize: _cellSize,
-                          cols: _cols,
-                          rows: _rows,
-                          isGameOver: _isGameOver.value,
-                          graphicsQuality: graphicsQuality,
-                          stepFraction: _stepFraction,
-                          direction: _direction,
-                        ),
-                        size: Size.infinite,
+          child: Stack(
+            children: [
+              // ── Game Canvas ───────────────────────────────────────────────
+              AnimatedBuilder(
+                animation: _controller,
+                builder: (context, _) {
+                  return RepaintBoundary(
+                    child: CustomPaint(
+                      painter: SnakePainter(
+                        snake: _snake,
+                        prevSnake: _prevSnake,
+                        food: _food,
+                        cols: _cols,
+                        rows: _rows,
+                        screenWidth: _screenWidth,
+                        screenHeight: _screenHeight,
+                        stepFraction: _stepFraction,
+                        direction: _direction,
+                        prevDirection: _prevDirection,
+                        isGameOver: _isGameOver.value,
+                        graphicsQuality: graphicsQuality,
                       ),
-                    );
-                  },
-                ),
+                      size: Size.infinite,
+                    ),
+                  );
+                },
+              ),
 
-                // ── Score ─────────────────────────────────────────────────────
-                Positioned(
-                  top: 12,
-                  left: 0,
-                  right: 0,
-                  child: Center(
-                    child: ValueListenableBuilder<int>(
-                      valueListenable: _score,
-                      builder: (context, score, _) => Text(
-                        '$score',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 48,
-                          fontWeight: FontWeight.bold,
-                          fontFamily: 'monospace',
-                          shadows: [
-                            Shadow(color: Colors.limeAccent, blurRadius: 15),
-                          ],
+              // ── Score Display ─────────────────────────────────────────────
+              Positioned(
+                top: 44,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: ValueListenableBuilder<int>(
+                    valueListenable: _score,
+                    builder: (context, score, _) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$score',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 44,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                            shadows: [
+                              Shadow(color: Colors.limeAccent, blurRadius: 15),
+                            ],
+                          ),
                         ),
-                      ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: _isNewBest,
+                          builder: (context, isNew, _) {
+                            if (!isNew) return const SizedBox.shrink();
+                            return Container(
+                              margin: const EdgeInsets.only(top: 2),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.limeAccent.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.limeAccent),
+                              ),
+                              child: const Text(
+                                '★ NEW RECORD ★',
+                                style: TextStyle(
+                                  color: Colors.limeAccent,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
                     ),
                   ),
                 ),
+              ),
 
-                // ── Start / Game-over overlay ─────────────────────────────────
-                ValueListenableBuilder<bool>(
-                  valueListenable: _isStarted,
-                  builder: (context, started, _) {
-                    return ValueListenableBuilder<bool>(
-                      valueListenable: _isGameOver,
-                      builder: (context, gameOver, _) {
-                        if (started && !gameOver)
-                          return const SizedBox.shrink();
-                        return Center(
-                          child: Container(
-                            padding: const EdgeInsets.all(30),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withAlpha(200),
-                              borderRadius: BorderRadius.circular(20),
-                              border: Border.all(
-                                color: Colors.limeAccent.withAlpha(100),
-                                width: 2,
-                              ),
+              // ── On-Screen Neon D-Pad Controls ─────────────────────────────
+              Positioned(
+                bottom: 18,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildDpadButton(Icons.keyboard_arrow_up_rounded, const Point(0, -1)),
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildDpadButton(Icons.keyboard_arrow_left_rounded, const Point(-1, 0)),
+                          const SizedBox(width: 54),
+                          _buildDpadButton(Icons.keyboard_arrow_right_rounded, const Point(1, 0)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      _buildDpadButton(Icons.keyboard_arrow_down_rounded, const Point(0, 1)),
+                    ],
+                  ),
+                ),
+              ),
+
+              // ── Start / Game-over overlay ─────────────────────────────────
+              ValueListenableBuilder<bool>(
+                valueListenable: _isStarted,
+                builder: (context, started, _) {
+                  return ValueListenableBuilder<bool>(
+                    valueListenable: _isGameOver,
+                    builder: (context, gameOver, _) {
+                      if (started && !gameOver) return const SizedBox.shrink();
+                      return Center(
+                        child: Container(
+                          padding: const EdgeInsets.all(30),
+                          margin: const EdgeInsets.symmetric(horizontal: 30),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.88),
+                            borderRadius: BorderRadius.circular(24),
+                            border: Border.all(
+                              color: Colors.limeAccent.withValues(alpha: 0.8),
+                              width: 2,
                             ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  gameOver ? 'GAME OVER' : 'NEON SNAKE',
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.limeAccent.withValues(alpha: 0.3),
+                                blurRadius: 20,
+                              ),
+                            ],
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                gameOver ? 'COLLISION DETECTED' : 'NEON SNAKE',
+                                style: const TextStyle(
+                                  color: Colors.limeAccent,
+                                  fontSize: 26,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: 3,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              if (gameOver)
+                                ValueListenableBuilder<int>(
+                                  valueListenable: _score,
+                                  builder: (context, score, _) => Column(
+                                    children: [
+                                      Text(
+                                        'Score: $score',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      if (_bestScore > 0)
+                                        Text(
+                                          'Best: $_bestScore',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              const SizedBox(height: 20),
+                              const Text(
+                                'Guide the cyber serpent inside the arena.\nAvoid hitting the perimeter walls or your own tail!',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                  height: 1.4,
+                                ),
+                              ),
+                              const SizedBox(height: 24),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: Colors.limeAccent.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.limeAccent),
+                                ),
+                                child: Text(
+                                  gameOver ? 'TAP TO RETRY' : 'TAP TO START',
                                   style: const TextStyle(
                                     color: Colors.limeAccent,
-                                    fontSize: 28,
-                                    fontWeight: FontWeight.bold,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w900,
                                     letterSpacing: 2,
                                   ),
                                 ),
-                                const SizedBox(height: 10),
-                                if (gameOver)
-                                  ValueListenableBuilder<int>(
-                                    valueListenable: _score,
-                                    builder: (context, score, _) => Text(
-                                      'Score: $score',
-                                      style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 20,
-                                      ),
-                                    ),
-                                  ),
-                                const SizedBox(height: 20),
-                                const Text(
-                                  'Swipe to steer the snake.\nEat the glowing orbs to grow!',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    color: Colors.white70,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                                const SizedBox(height: 20),
-                                Text(
-                                  gameOver ? 'TAP TO RETRY' : 'TAP TO START',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
-                        );
-                      },
-                    );
-                  },
-                ),
-
-                // ── Back Button ───────────────────────────────────────────────
-                Positioned(
-                  top: 4,
-                  left: 4,
-                  child: IconButton(
-                    icon: const Icon(
-                      Icons.arrow_back_ios_new,
-                      color: Colors.white,
-                    ),
-                    onPressed: () {
-                      if (_isStarted.value && !_isGameOver.value) {
-                        _isPaused.value = true;
-                      } else {
-                        Navigator.pop(context);
-                      }
+                        ),
+                      );
                     },
-                  ),
-                ),
+                  );
+                },
+              ),
 
-                // ── Pause overlay ─────────────────────────────────────────────
-                ValueListenableBuilder<bool>(
-                  valueListenable: _isPaused,
-                  builder: (context, paused, _) {
-                    if (!paused) return const SizedBox.shrink();
-                    return PauseOverlay(
-                      onResume: () => _isPaused.value = false,
-                      onHome: () => Navigator.pop(context),
-                      onToggleMusic: () {
-                        final enabled = !AudioManager().isMusicEnabled;
-                        AudioManager().toggleMusic(enabled);
-                        ref
-                            .read(musicEnabledProvider.notifier)
-                            .setValue(enabled);
-                      },
-                      onToggleSfx: () {
-                        final enabled = !AudioManager().isSfxEnabled;
-                        AudioManager().toggleSfx(enabled);
-                        ref.read(sfxEnabledProvider.notifier).setValue(enabled);
-                      },
-                      onToggleGraphics: () =>
-                          ref.read(graphicsQualityProvider.notifier).cycle(),
-                      isMusicEnabled: ref.read(musicEnabledProvider),
-                      isSfxEnabled: ref.read(sfxEnabledProvider),
-                      graphicsQuality: graphicsQuality,
-                    );
+              // ── Top-Left Back Button ──────────────────────────────────────
+              Positioned(
+                top: 44,
+                left: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      _isPaused.value = true;
+                    } else {
+                      Navigator.pop(context);
+                    }
                   },
                 ),
-              ],
-            ),
+              ),
+
+              // ── Top-Right Pause Button ────────────────────────────────────
+              Positioned(
+                top: 44,
+                right: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      SettingsManager().triggerLightHaptic();
+                      _isPaused.value = true;
+                    }
+                  },
+                ),
+              ),
+
+              // ── Pause overlay ─────────────────────────────────────────────
+              ValueListenableBuilder<bool>(
+                valueListenable: _isPaused,
+                builder: (context, paused, _) {
+                  if (!paused) return const SizedBox.shrink();
+                  return PauseOverlay(
+                    onResume: () => _isPaused.value = false,
+                    onHome: () => Navigator.pop(context),
+                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
+                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
+                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
+                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    isMusicEnabled: isMusicEnabled,
+                    isSfxEnabled: isSfxEnabled,
+                    isHapticsEnabled: isHapticsEnabled,
+                    graphicsQuality: graphicsQuality,
+                  );
+                },
+              ),
+            ],
           ),
         ),
       ),
@@ -363,316 +519,221 @@ class _NeonSnakeGameState extends ConsumerState<NeonSnakeGame>
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Snake Painter — smooth movement + realistic snake appearance
-// ─────────────────────────────────────────────────────────────────────────────
 class SnakePainter extends CustomPainter {
   final List<Point<int>> snake;
+  final List<Point<int>> prevSnake;
   final Point<int> food;
-  final double cellSize;
   final int cols;
   final int rows;
-  final bool isGameOver;
-  final GraphicsQuality graphicsQuality;
+  final double screenWidth;
+  final double screenHeight;
   final double stepFraction;
   final Point<int> direction;
+  final Point<int> prevDirection;
+  final bool isGameOver;
+  final GraphicsQuality graphicsQuality;
 
   SnakePainter({
     required this.snake,
+    required this.prevSnake,
     required this.food,
-    required this.cellSize,
     required this.cols,
     required this.rows,
-    required this.isGameOver,
-    required this.graphicsQuality,
+    required this.screenWidth,
+    required this.screenHeight,
     required this.stepFraction,
     required this.direction,
+    required this.prevDirection,
+    required this.isGameOver,
+    required this.graphicsQuality,
   });
-
-  // Center of a grid cell in pixel space
-  Offset _gridCenter(Point<int> p) =>
-      Offset((p.x + 0.5) * cellSize, (p.y + 0.5) * cellSize);
-
-  // True when two grid points are on opposite sides of a wrap boundary
-  bool _isWrapping(Point<int> a, Point<int> b) =>
-      (a.x - b.x).abs() > cols ~/ 2 || (a.y - b.y).abs() > rows ~/ 2;
-
-  // Compute smooth pixel positions for every snake segment
-  List<Offset> _computePositions() {
-    final List<Offset> out = [];
-    for (int i = 0; i < snake.length; i++) {
-      if (i == 0) {
-        // Head moves from its current cell toward the next cell
-        final from = _gridCenter(snake[0]);
-        final nextGrid = Point(
-          (snake[0].x + direction.x + cols) % cols,
-          (snake[0].y + direction.y + rows) % rows,
-        );
-        if (_isWrapping(snake[0], nextGrid)) {
-          out.add(from);
-        } else {
-          out.add(Offset.lerp(from, _gridCenter(nextGrid), stepFraction)!);
-        }
-      } else {
-        // Each body segment follows the one ahead of it
-        final behind = _gridCenter(snake[i]);
-        final ahead = _gridCenter(snake[i - 1]);
-        if (_isWrapping(snake[i], snake[i - 1])) {
-          out.add(behind);
-        } else {
-          out.add(Offset.lerp(behind, ahead, stepFraction)!);
-        }
-      }
-    }
-    return out;
-  }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (snake.isEmpty) return;
+    if (screenWidth <= 0 || screenHeight <= 0 || snake.isEmpty) return;
 
-    final positions = _computePositions();
-    final r = cellSize * 0.38; // body half-width
+    // Arena geometry
+    const double arenaTop = 110.0;
+    final double arenaBottom = screenHeight - 150.0;
+    final double availableHeight = arenaBottom - arenaTop;
+    final double availableWidth = screenWidth - 32.0;
 
-    _drawFood(canvas);
-    _drawBody(canvas, positions, r);
-    if (positions.length >= 2) _drawTail(canvas, positions, r);
-    _drawHead(canvas, positions, r);
-  }
+    final double cellSize = min(availableWidth / cols, availableHeight / rows);
+    final double arenaWidth = cols * cellSize;
+    final double arenaHeight = rows * cellSize;
 
-  // ── Food ──────────────────────────────────────────────────────────────────
-  void _drawFood(Canvas canvas) {
-    final center =
-        Offset((food.x + 0.5) * cellSize, (food.y + 0.5) * cellSize);
-    final fr = cellSize * 0.3;
+    final double originX = (screenWidth - arenaWidth) / 2;
+    final double originY = arenaTop + (availableHeight - arenaHeight) / 2;
 
-    if (graphicsQuality != GraphicsQuality.low) {
-      canvas.drawCircle(
-        center,
-        fr * 2.0,
-        Paint()
-          ..color = Colors.pinkAccent.withAlpha(55)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10),
-      );
-    }
-    canvas.drawCircle(center, fr, Paint()..color = Colors.pinkAccent);
-    // Highlight
-    canvas.drawCircle(
-      center - Offset(fr * 0.28, fr * 0.28),
-      fr * 0.32,
-      Paint()..color = Colors.white.withAlpha(200),
-    );
-  }
+    final arenaRect = Rect.fromLTWH(originX, originY, arenaWidth, arenaHeight);
 
-  // ── Body ──────────────────────────────────────────────────────────────────
-  void _drawBody(Canvas canvas, List<Offset> positions, double r) {
-    if (positions.length < 2) return;
-
-    const baseColor = Color(0xFF1A5E20);
-    const darkColor = Color(0xFF0D3311);
-    final scaleColor =
-        isGameOver ? Colors.orangeAccent : Colors.limeAccent;
-    final tubeColor = isGameOver ? const Color(0xFF8B0000) : baseColor;
-
-    // Connecting tubes (drawn before circles so circles sit on top)
-    final tubePaint = Paint()
-      ..color = tubeColor
-      ..strokeWidth = r * 1.75
-      ..strokeCap = StrokeCap.round
-      ..style = PaintingStyle.stroke;
-
-    for (int i = 1; i < positions.length; i++) {
-      canvas.drawLine(positions[i], positions[i - 1], tubePaint);
-    }
-
-    // Segment circles with scale detail (tail → neck)
-    for (int i = positions.length - 1; i >= 1; i--) {
-      final isTail = i == positions.length - 1;
-      final segR = isTail ? r * 0.5 : r * 0.9;
-
-      // Darken toward the tail for depth
-      final t = positions.length > 2
-          ? i / (positions.length - 1).toDouble()
-          : 0.0;
-      final segColor = isGameOver
-          ? Color.lerp(const Color(0xFF8B0000), const Color(0xFF5C0000), t)!
-          : Color.lerp(baseColor, darkColor, t)!;
-
-      canvas.drawCircle(positions[i], segR, Paint()..color = segColor);
-
-      // Scale arcs on non-tail, non-neck segments
-      if (!isTail && i < positions.length - 1) {
-        _drawScaleArcs(
-          canvas,
-          positions[i],
-          positions[i - 1],
-          positions[i + 1],
-          segR,
-          scaleColor,
-        );
-      }
-    }
-  }
-
-  // Small arcs on each body segment to suggest scales
-  void _drawScaleArcs(
-    Canvas canvas,
-    Offset pos,
-    Offset ahead,
-    Offset behind,
-    double r,
-    Color scaleColor,
-  ) {
-    final forward = ahead - behind;
-    final dist = forward.distance;
-    if (dist < 0.001) return;
-    final norm = forward / dist;
-
-    final scalePaint = Paint()
-      ..color = scaleColor.withAlpha(80)
+    // ── Draw Fixed Arena Boundary ───────────────────────────────────────────
+    final borderPaint = Paint()
+      ..color = Colors.limeAccent.withValues(alpha: 0.6)
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.9;
+      ..strokeWidth = 2.5;
 
-    canvas.save();
-    canvas.translate(pos.dx, pos.dy);
-    canvas.rotate(atan2(norm.dy, norm.dx));
-
-    // Two scale arcs per segment (top and bottom)
-    canvas.drawArc(
-      Rect.fromCenter(
-          center: Offset(0, -r * 0.38), width: r * 1.5, height: r * 0.95),
-      pi * 0.15,
-      pi * 0.7,
-      false,
-      scalePaint,
-    );
-    canvas.drawArc(
-      Rect.fromCenter(
-          center: Offset(0, r * 0.38), width: r * 1.5, height: r * 0.95),
-      -pi * 0.85,
-      pi * 0.7,
-      false,
-      scalePaint,
-    );
-    canvas.restore();
-  }
-
-  // ── Pointed tail ─────────────────────────────────────────────────────────
-  void _drawTail(Canvas canvas, List<Offset> positions, double r) {
-    final tail = positions.last;
-    final preTail = positions[positions.length - 2];
-    final dir = tail - preTail;
-    final dist = dir.distance;
-    if (dist < 0.001) return;
-
-    final norm = dir / dist;
-    final perp = Offset(-norm.dy, norm.dx);
-    final tailColor =
-        isGameOver ? const Color(0xFF8B0000) : const Color(0xFF1A5E20);
-
-    final path = Path()
-      ..moveTo((tail + norm * r * 1.1).dx, (tail + norm * r * 1.1).dy)
-      ..lineTo(
-          (tail - norm * r * 0.2 + perp * r * 0.5).dx,
-          (tail - norm * r * 0.2 + perp * r * 0.5).dy)
-      ..lineTo(
-          (tail - norm * r * 0.2 - perp * r * 0.5).dx,
-          (tail - norm * r * 0.2 - perp * r * 0.5).dy)
-      ..close();
-
-    canvas.drawPath(path, Paint()..color = tailColor);
-  }
-
-  // ── Head with eyes, tongue, nostrils ────────────────────────────────────
-  void _drawHead(Canvas canvas, List<Offset> positions, double r) {
-    final headPos = positions[0];
-    final dirNorm =
-        Offset(direction.x.toDouble(), direction.y.toDouble());
-    final perpDir = Offset(-dirNorm.dy, dirNorm.dx);
-
-    final headColor =
-        isGameOver ? Colors.redAccent : Colors.cyanAccent;
-    final headDark =
-        isGameOver ? const Color(0xFF8B0000) : const Color(0xFF005522);
-    final headR = r * 1.15;
-
-    // Soft glow behind the head
     if (graphicsQuality != GraphicsQuality.low) {
-      canvas.drawCircle(
-        headPos,
-        headR * 1.6,
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(arenaRect, const Radius.circular(16)),
         Paint()
-          ..color = headColor.withAlpha(35)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10),
+          ..color = Colors.limeAccent.withValues(alpha: 0.15)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 6.0
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 10 : 5),
       );
     }
 
-    // Head shape — elongated oval in movement direction
-    canvas.save();
-    canvas.translate(headPos.dx, headPos.dy);
-    canvas.rotate(atan2(dirNorm.dy, dirNorm.dx));
-
-    // Shadow/dark base
-    canvas.drawOval(
-      Rect.fromCenter(
-          center: Offset.zero, width: headR * 2.3, height: headR * 1.8),
-      Paint()..color = headDark,
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(arenaRect, const Radius.circular(16)),
+      Paint()..color = const Color(0xFF080820).withValues(alpha: 0.8),
     );
-    // Bright overlay
-    canvas.drawOval(
-      Rect.fromCenter(
-          center: Offset(headR * 0.05, 0),
-          width: headR * 2.1,
-          height: headR * 1.65),
-      Paint()..color = headColor,
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(arenaRect, const Radius.circular(16)),
+      borderPaint,
     );
 
-    // Nostril dots
-    final nostrilPaint = Paint()..color = Colors.black.withAlpha(200);
-    canvas.drawCircle(Offset(headR * 0.72, -r * 0.24), r * 0.11, nostrilPaint);
-    canvas.drawCircle(Offset(headR * 0.72, r * 0.24), r * 0.11, nostrilPaint);
+    // Arena Corner Accents
+    final cornerAccentPaint = Paint()
+      ..color = Colors.limeAccent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4.0;
+    const cl = 16.0;
+    // Top Left
+    canvas.drawLine(Offset(originX, originY + cl), Offset(originX, originY), cornerAccentPaint);
+    canvas.drawLine(Offset(originX, originY), Offset(originX + cl, originY), cornerAccentPaint);
+    // Top Right
+    canvas.drawLine(Offset(originX + arenaWidth - cl, originY), Offset(originX + arenaWidth, originY), cornerAccentPaint);
+    canvas.drawLine(Offset(originX + arenaWidth, originY), Offset(originX + arenaWidth, originY + cl), cornerAccentPaint);
+    // Bottom Left
+    canvas.drawLine(Offset(originX, originY + arenaHeight - cl), Offset(originX, originY + arenaHeight), cornerAccentPaint);
+    canvas.drawLine(Offset(originX, originY + arenaHeight), Offset(originX + cl, originY + arenaHeight), cornerAccentPaint);
+    // Bottom Right
+    canvas.drawLine(Offset(originX + arenaWidth - cl, originY + arenaHeight), Offset(originX + arenaWidth, originY + arenaHeight), cornerAccentPaint);
+    canvas.drawLine(Offset(originX + arenaWidth, originY + arenaHeight), Offset(originX + arenaWidth, originY + arenaHeight - cl), cornerAccentPaint);
 
-    canvas.restore();
+    // ── Draw Food ───────────────────────────────────────────────────────────
+    final foodCenter = Offset(
+      originX + food.x * cellSize + cellSize / 2,
+      originY + food.y * cellSize + cellSize / 2,
+    );
 
-    // Eyes (world space so they rotate with direction correctly)
-    final eyeCenter1 = headPos + dirNorm * r * 0.45 + perpDir * r * 0.52;
-    final eyeCenter2 = headPos + dirNorm * r * 0.45 - perpDir * r * 0.52;
-    final eyeR = r * 0.27;
-    final pupilR = eyeR * 0.56;
+    if (graphicsQuality != GraphicsQuality.low) {
+      canvas.drawCircle(
+        foodCenter,
+        cellSize * 0.7,
+        Paint()
+          ..color = Colors.pinkAccent.withValues(alpha: 0.4)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 12 : 6),
+      );
+    }
+    canvas.drawCircle(foodCenter, cellSize * 0.38, Paint()..color = Colors.pinkAccent);
+    canvas.drawCircle(foodCenter, cellSize * 0.18, Paint()..color = Colors.white);
 
-    canvas.drawCircle(eyeCenter1, eyeR, Paint()..color = Colors.white);
-    canvas.drawCircle(eyeCenter2, eyeR, Paint()..color = Colors.white);
+    // ── 60 FPS Interpolated Snake Body & Serpent Character ─────────────────
+    final List<Offset> interpolatedPoints = [];
+    final double t = stepFraction.clamp(0.0, 1.0);
 
-    final pupilShift = dirNorm * eyeR * 0.18;
-    canvas.drawCircle(
-        eyeCenter1 + pupilShift, pupilR, Paint()..color = Colors.black);
-    canvas.drawCircle(
-        eyeCenter2 + pupilShift, pupilR, Paint()..color = Colors.black);
+    for (int i = 0; i < snake.length; i++) {
+      final cur = snake[i];
+      final prev = (i < prevSnake.length) ? prevSnake[i] : cur;
 
-    // Eye shine
-    final shineOff = -dirNorm * eyeR * 0.15 - perpDir * eyeR * 0.05;
-    canvas.drawCircle(eyeCenter1 + shineOff, eyeR * 0.22,
-        Paint()..color = Colors.white.withAlpha(210));
-    canvas.drawCircle(eyeCenter2 + shineOff, eyeR * 0.22,
-        Paint()..color = Colors.white.withAlpha(210));
+      final double px = originX + (prev.x + (cur.x - prev.x) * t) * cellSize + cellSize / 2;
+      final double py = originY + (prev.y + (cur.y - prev.y) * t) * cellSize + cellSize / 2;
+      interpolatedPoints.add(Offset(px, py));
+    }
 
-    // Tongue (forked) — only when alive
-    if (!isGameOver) {
-      final tongueBase = headPos + dirNorm * headR * 1.05;
-      final tongueMid = tongueBase + dirNorm * r * 0.5;
-      final fork1 = tongueMid + dirNorm * r * 0.38 + perpDir * r * 0.3;
-      final fork2 = tongueMid + dirNorm * r * 0.38 - perpDir * r * 0.3;
+    if (interpolatedPoints.isEmpty) return;
 
-      final tonguePaint = Paint()
-        ..color = Colors.red.shade400
-        ..strokeWidth = 1.6
+    // Draw snake body segments (from tail to neck) with organic tapering
+    final int count = interpolatedPoints.length;
+    for (int i = count - 1; i >= 1; i--) {
+      final p1 = interpolatedPoints[i];
+      final p2 = interpolatedPoints[i - 1];
+
+      final double taperRatio = (1.0 - (i / count)).clamp(0.4, 1.0);
+      final double segRadius = (cellSize * 0.42) * taperRatio;
+
+      final bodyColor = isGameOver
+          ? Colors.redAccent.withValues(alpha: 0.8)
+          : Color.lerp(Colors.greenAccent, Colors.limeAccent, taperRatio)!;
+
+      if (graphicsQuality != GraphicsQuality.low) {
+        final glowPaint = Paint()
+          ..color = bodyColor.withValues(alpha: 0.3)
+          ..strokeWidth = segRadius * 2.2
+          ..strokeCap = StrokeCap.round
+          ..style = PaintingStyle.stroke
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 8 : 4);
+        canvas.drawLine(p1, p2, glowPaint);
+      }
+
+      final segPaint = Paint()
+        ..color = bodyColor
+        ..strokeWidth = segRadius * 2
         ..strokeCap = StrokeCap.round
         ..style = PaintingStyle.stroke;
+      canvas.drawLine(p1, p2, segPaint);
 
-      canvas.drawLine(tongueBase, tongueMid, tonguePaint);
-      canvas.drawLine(tongueMid, fork1, tonguePaint);
-      canvas.drawLine(tongueMid, fork2, tonguePaint);
+      // Spine highlight
+      final spinePaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.4 * taperRatio)
+        ..strokeWidth = segRadius * 0.6
+        ..strokeCap = StrokeCap.round
+        ..style = PaintingStyle.stroke;
+      canvas.drawLine(p1, p2, spinePaint);
     }
+
+    // Draw Snake Head
+    final headPos = interpolatedPoints.first;
+    final double headRadius = cellSize * 0.46;
+    final double angle = atan2(direction.y.toDouble(), direction.x.toDouble());
+
+    canvas.save();
+    canvas.translate(headPos.dx, headPos.dy);
+    canvas.rotate(angle);
+
+    final headColor = isGameOver ? Colors.redAccent : Colors.limeAccent;
+
+    if (graphicsQuality != GraphicsQuality.low) {
+      canvas.drawCircle(
+        Offset.zero,
+        headRadius * 1.3,
+        Paint()
+          ..color = headColor.withValues(alpha: 0.35)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 10 : 5),
+      );
+    }
+
+    // Head capsule
+    final headRRect = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: const Offset(2, 0), width: headRadius * 2.2, height: headRadius * 2),
+      Radius.circular(headRadius * 0.9),
+    );
+    canvas.drawRRect(headRRect, Paint()..color = headColor);
+
+    // Glowing Cyber Eyes
+    final eyePaint = Paint()..color = Colors.cyanAccent;
+    final pupilPaint = Paint()..color = const Color(0xFF0D0D2B);
+
+    final double eyeOffsetY = headRadius * 0.45;
+    final double eyeOffsetX = headRadius * 0.2;
+
+    // Top Eye
+    canvas.drawCircle(Offset(eyeOffsetX, -eyeOffsetY), headRadius * 0.28, eyePaint);
+    canvas.drawCircle(Offset(eyeOffsetX + 1, -eyeOffsetY), headRadius * 0.14, pupilPaint);
+    canvas.drawCircle(Offset(eyeOffsetX + 0.5, -eyeOffsetY - 0.5), headRadius * 0.07, Paint()..color = Colors.white);
+
+    // Bottom Eye
+    canvas.drawCircle(Offset(eyeOffsetX, eyeOffsetY), headRadius * 0.28, eyePaint);
+    canvas.drawCircle(Offset(eyeOffsetX + 1, eyeOffsetY), headRadius * 0.14, pupilPaint);
+    canvas.drawCircle(Offset(eyeOffsetX + 0.5, eyeOffsetY - 0.5), headRadius * 0.07, Paint()..color = Colors.white);
+
+    // Subtle snout nostrils
+    canvas.drawCircle(Offset(headRadius * 0.9, -headRadius * 0.2), 1.2, Paint()..color = Colors.black38);
+    canvas.drawCircle(Offset(headRadius * 0.9, headRadius * 0.2), 1.2, Paint()..color = Colors.black38);
+
+    canvas.restore();
   }
 
   @override

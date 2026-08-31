@@ -30,22 +30,79 @@ final graphicsQualityProvider =
 );
 
 // ---------------------------------------------------------------------------
-// Audio state providers
-// These are simple toggles backed by the AudioManager singleton.
+// Audio state providers (backed by SettingsManager and AudioManager)
 // ---------------------------------------------------------------------------
 
-final musicEnabledProvider = StateNotifierProvider<_BoolNotifier, bool>(
-  (ref) => _BoolNotifier(AudioManager().isMusicEnabled),
-);
+class MusicEnabledNotifier extends StateNotifier<bool> {
+  MusicEnabledNotifier() : super(SettingsManager().isMusicEnabled);
 
-final sfxEnabledProvider = StateNotifierProvider<_BoolNotifier, bool>(
-  (ref) => _BoolNotifier(AudioManager().isSfxEnabled),
-);
+  void toggle() {
+    final next = !state;
+    state = next;
+    SettingsManager().setMusicEnabled(next);
+    AudioManager().toggleMusic(next);
+  }
 
-class _BoolNotifier extends StateNotifier<bool> {
-  _BoolNotifier(super.initial);
-
-  void toggle() => state = !state;
-  // ignore: use_setters_to_change_properties
-  void setValue(bool v) => state = v;
+  void set(bool value) {
+    if (state == value) return;
+    state = value;
+    SettingsManager().setMusicEnabled(value);
+    AudioManager().toggleMusic(value);
+  }
 }
+
+final musicEnabledProvider = StateNotifierProvider<MusicEnabledNotifier, bool>(
+  (ref) => MusicEnabledNotifier(),
+);
+
+class SfxEnabledNotifier extends StateNotifier<bool> {
+  SfxEnabledNotifier() : super(SettingsManager().isSfxEnabled);
+
+  void toggle() {
+    final next = !state;
+    state = next;
+    SettingsManager().setSfxEnabled(next);
+    AudioManager().toggleSfx(next);
+  }
+
+  void set(bool value) {
+    if (state == value) return;
+    state = value;
+    SettingsManager().setSfxEnabled(value);
+    AudioManager().toggleSfx(value);
+  }
+}
+
+final sfxEnabledProvider = StateNotifierProvider<SfxEnabledNotifier, bool>(
+  (ref) => SfxEnabledNotifier(),
+);
+
+// ---------------------------------------------------------------------------
+// Haptics provider (backed by SettingsManager)
+// ---------------------------------------------------------------------------
+
+class HapticsEnabledNotifier extends StateNotifier<bool> {
+  HapticsEnabledNotifier() : super(SettingsManager().isHapticsEnabled);
+
+  void toggle() {
+    final next = !state;
+    state = next;
+    SettingsManager().setHapticsEnabled(next);
+    if (next) {
+      SettingsManager().triggerLightHaptic();
+    }
+  }
+
+  void set(bool value) {
+    if (state == value) return;
+    state = value;
+    SettingsManager().setHapticsEnabled(value);
+    if (value) {
+      SettingsManager().triggerLightHaptic();
+    }
+  }
+}
+
+final hapticsEnabledProvider = StateNotifierProvider<HapticsEnabledNotifier, bool>(
+  (ref) => HapticsEnabledNotifier(),
+);

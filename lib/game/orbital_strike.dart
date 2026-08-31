@@ -26,11 +26,13 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
   List<Enemy> enemies = [];
   double spawnRate = 2000;
   int _lastSpawnMs = 0;
+  int _bestScore = 0;
 
   final ValueNotifier<int> _score = ValueNotifier(0);
   final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
   final ValueNotifier<bool> _isStarted = ValueNotifier(false);
   final ValueNotifier<bool> _isPaused = ValueNotifier(false);
+  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
 
   final Random random = Random();
 
@@ -41,17 +43,24 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
       vsync: this,
       duration: const Duration(seconds: 1),
     )..addListener(_update);
+    _loadBestScore();
+  }
+
+  Future<void> _loadBestScore() async {
+    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('orbital');
   }
 
   void _startGame() {
     _score.value = 0;
     _isGameOver.value = false;
     _isStarted.value = true;
+    _isNewBest.value = false;
     enemies = [];
     shieldAngle = 0;
     spawnRate = 2000;
     _lastSpawnMs = DateTime.now().millisecondsSinceEpoch;
     AudioManager().playSfx('start.mp3');
+    SettingsManager().triggerLightHaptic();
     _controller.repeat();
   }
 
@@ -102,8 +111,12 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
 
         if (diff < shieldWidth / 2) {
           _score.value++;
+          if (_score.value > _bestScore && _bestScore > 0) {
+            _isNewBest.value = true;
+          }
           toRemove.add(enemy);
           AudioManager().playSfx('hit.mp3');
+          SettingsManager().triggerLightHaptic();
         } else {
           _gameOver();
           return;
@@ -116,8 +129,13 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
   void _gameOver() {
     _isGameOver.value = true;
     AudioManager().playSfx('gameover.mp3');
+    SettingsManager().triggerHeavyHaptic();
     _controller.stop();
     DatabaseService(uid: widget.uid).updateScore('orbital', _score.value);
+    if (_score.value > _bestScore) {
+      _bestScore = _score.value;
+      _isNewBest.value = true;
+    }
   }
 
   void _onTap() {
@@ -127,6 +145,7 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
     } else {
       shieldRotationDirection = -shieldRotationDirection;
       AudioManager().playSfx('jump.mp3');
+      SettingsManager().triggerLightHaptic();
     }
   }
 
@@ -137,18 +156,24 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
     _isGameOver.dispose();
     _isStarted.dispose();
     _isPaused.dispose();
+    _isNewBest.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
+    final isMusicEnabled = ref.watch(musicEnabledProvider);
+    final isSfxEnabled = ref.watch(sfxEnabledProvider);
+    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return PopScope(
       canPop: _isGameOver.value || !_isStarted.value,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) _isPaused.value = true;
+        if (_isStarted.value && !_isGameOver.value) {
+          _isPaused.value = true;
+        }
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
@@ -183,14 +208,44 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                 child: Center(
                   child: ValueListenableBuilder<int>(
                     valueListenable: _score,
-                    builder: (context, score, _) => Text(
-                      '$score',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 48,
-                        fontWeight: FontWeight.bold,
-                        shadows: [Shadow(color: Colors.pinkAccent, blurRadius: 15)],
-                      ),
+                    builder: (context, score, _) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$score',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 48,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                            shadows: [Shadow(color: Colors.pinkAccent, blurRadius: 15)],
+                          ),
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: _isNewBest,
+                          builder: (context, isNew, _) {
+                            if (!isNew) return const SizedBox.shrink();
+                            return Container(
+                              margin: const EdgeInsets.only(top: 4),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.pinkAccent.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.pinkAccent),
+                              ),
+                              child: const Text(
+                                '★ NEW RECORD ★',
+                                style: TextStyle(
+                                  color: Colors.pinkAccent,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -207,11 +262,18 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                       return Center(
                         child: Container(
                           padding: const EdgeInsets.all(30),
+                          margin: const EdgeInsets.symmetric(horizontal: 30),
                           decoration: BoxDecoration(
-                            color: Colors.black.withAlpha(200),
-                            borderRadius: BorderRadius.circular(20),
+                            color: Colors.black.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(24),
                             border: Border.all(
-                                color: Colors.pinkAccent.withAlpha(100), width: 2),
+                                color: Colors.pinkAccent.withValues(alpha: 0.8), width: 2),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.pinkAccent.withValues(alpha: 0.3),
+                                blurRadius: 20,
+                              ),
+                            ],
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -222,30 +284,61 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                                   color: Colors.pinkAccent,
                                   fontSize: 28,
                                   fontWeight: FontWeight.bold,
-                                  letterSpacing: 2,
+                                  letterSpacing: 3,
                                 ),
                               ),
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
                                   valueListenable: _score,
-                                  builder: (context, score, _) => Text(
-                                    'Score: $score',
-                                    style: const TextStyle(
-                                        color: Colors.white, fontSize: 20),
+                                  builder: (context, score, _) => Column(
+                                    children: [
+                                      Text(
+                                        'Score: $score',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      if (_bestScore > 0)
+                                        Text(
+                                          'Best: $_bestScore',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
                               const SizedBox(height: 20),
-                              Text(
-                                gameOver ? 'TAP TO RETRY' : 'TAP TO DEFEND',
-                                style: const TextStyle(
-                                    color: Colors.white70, fontSize: 16),
-                              ),
-                              const SizedBox(height: 10),
                               const Text(
-                                'Tap to change shield direction',
-                                style:
-                                    TextStyle(color: Colors.white38, fontSize: 12),
+                                'Tap to reverse shield rotation.\nBlock incoming threats from entering the core!',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                  height: 1.4,
+                                ),
+                              ),
+                              const SizedBox(height: 24),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: Colors.pinkAccent.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.pinkAccent),
+                                ),
+                                child: Text(
+                                  gameOver ? 'TAP TO RETRY' : 'TAP TO DEFEND',
+                                  style: const TextStyle(
+                                    color: Colors.pinkAccent,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 2,
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -258,8 +351,8 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
 
               // ── Back Button ───────────────────────────────────────────────
               Positioned(
-                top: 50,
-                left: 20,
+                top: 48,
+                left: 16,
                 child: IconButton(
                   icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
                   onPressed: () {
@@ -267,6 +360,25 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                       _isPaused.value = true;
                     } else {
                       Navigator.pop(context);
+                    }
+                  },
+                ),
+              ),
+
+              // ── Top-Right Pause Button ────────────────────────────────────
+              Positioned(
+                top: 48,
+                right: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      SettingsManager().triggerLightHaptic();
+                      _isPaused.value = true;
                     }
                   },
                 ),
@@ -280,20 +392,13 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                   return PauseOverlay(
                     onResume: () => _isPaused.value = false,
                     onHome: () => Navigator.pop(context),
-                    onToggleMusic: () {
-                      final enabled = !AudioManager().isMusicEnabled;
-                      AudioManager().toggleMusic(enabled);
-                      ref.read(musicEnabledProvider.notifier).setValue(enabled);
-                    },
-                    onToggleSfx: () {
-                      final enabled = !AudioManager().isSfxEnabled;
-                      AudioManager().toggleSfx(enabled);
-                      ref.read(sfxEnabledProvider.notifier).setValue(enabled);
-                    },
-                    onToggleGraphics: () =>
-                        ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: ref.read(musicEnabledProvider),
-                    isSfxEnabled: ref.read(sfxEnabledProvider),
+                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
+                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
+                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
+                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    isMusicEnabled: isMusicEnabled,
+                    isSfxEnabled: isSfxEnabled,
+                    isHapticsEnabled: isHapticsEnabled,
                     graphicsQuality: graphicsQuality,
                   );
                 },
@@ -319,14 +424,7 @@ class OrbitalPainter extends CustomPainter {
   final bool isGameOver;
   final GraphicsQuality graphicsQuality;
 
-  // ── Cached Paint objects ──────────────────────────────────────────────────
-  static final Paint _ringPaint = Paint()
-    ..color = Colors.white.withAlpha(10)
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = 1;
-
   static final Paint _coreWhite = Paint()..color = Colors.white;
-
   static final Paint _enemyCore = Paint()..color = Colors.white;
 
   OrbitalPainter({
@@ -342,8 +440,13 @@ class OrbitalPainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height / 2);
 
     // Background rings
+    final ringPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.04)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+
     for (int i = 1; i <= 4; i++) {
-      canvas.drawCircle(center, i * 100.0, _ringPaint);
+      canvas.drawCircle(center, i * 100.0, ringPaint);
     }
 
     // Core
@@ -356,7 +459,7 @@ class OrbitalPainter extends CustomPainter {
           center,
           30,
           Paint()
-            ..color = (isGameOver ? Colors.red : Colors.pink).withAlpha(100)
+            ..color = (isGameOver ? Colors.red : Colors.pink).withValues(alpha: 0.4)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 20),
         );
       }
@@ -381,7 +484,7 @@ class OrbitalPainter extends CustomPainter {
           shieldWidth,
           false,
           Paint()
-            ..color = Colors.cyanAccent.withAlpha(100)
+            ..color = Colors.cyanAccent.withValues(alpha: 0.4)
             ..strokeWidth = 12
             ..style = PaintingStyle.stroke
             ..strokeCap = StrokeCap.round
@@ -431,7 +534,7 @@ class OrbitalPainter extends CustomPainter {
           center.dy + sin(enemy.angle) * (enemy.distance + 20),
         ),
         Paint()
-          ..color = Colors.amber.withAlpha(100)
+          ..color = Colors.amber.withValues(alpha: 0.4)
           ..strokeWidth = 2,
       );
     }

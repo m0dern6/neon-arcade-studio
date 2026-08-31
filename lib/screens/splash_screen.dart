@@ -15,9 +15,11 @@ class SplashScreen extends StatefulWidget {
 class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderStateMixin {
   double _progress = 0.0;
   String _statusText = "INITIALIZING CORE...";
+  String _versionText = "BUILD: 1.0.1+9";
   bool _isUpdateRequired = false;
   late AnimationController _pulseController;
-  final String _playStoreUrl = "https://play.google.com/store/apps/details?id=com.google.android.play.games"; // Placeholder
+  final String _playStoreWebUrl = "https://play.google.com/store/apps/details?id=com.neon.arcade.studio";
+  final String _playStoreMarketUrl = "market://details?id=com.neon.arcade.studio";
 
   @override
   void initState() {
@@ -34,9 +36,9 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
   Future<void> _startBootSequence() async {
     // 1. Initial Load
     await _updateProgress(0.2, "CHECKING ENCRYPTION...");
-    await Future.delayed(const Duration(milliseconds: 500));
+    await Future.delayed(const Duration(milliseconds: 300));
 
-    // 2. Check for Updates
+    // 2. Check for Updates & Load Version Info
     await _updateProgress(0.4, "SCANNING FOR PATCHES...");
     await _checkForUpdates();
 
@@ -47,31 +49,30 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
     }
 
     // 3. Simulate In-game Asset Patching
-    // Even if no "binary" update, we can simulate asset syncing for theme consistency
     await _simulateAssetPatching();
 
-    await _updateProgress(1.0, "READY");
-    await Future.delayed(const Duration(milliseconds: 500));
+    await _updateProgress(1.0, "SYSTEM READY");
+    await Future.delayed(const Duration(milliseconds: 300));
     _navigateToHome();
   }
 
   Future<void> _checkForUpdates() async {
     try {
-      final Info = await PackageInfo.fromPlatform();
-      int currentBuild = int.tryParse(Info.buildNumber) ?? 0;
+      final info = await PackageInfo.fromPlatform();
+      if (mounted) {
+        setState(() {
+          _versionText = "v${info.version}+${info.buildNumber}";
+        });
+      }
+      int currentBuild = int.tryParse(info.buildNumber) ?? 0;
       
-      // MOCK logic: Suppose latest remote build is 10 (current is 6)
-      // If build < 10, we require an update
-      const int latestRemoteBuild = 10; 
-      
+      const int latestRemoteBuild = 9; 
       if (currentBuild < latestRemoteBuild) {
-        // Only require update if it's a major jump
-        // For minor jumps, we just do the "ingame themed update" simulation
         if (latestRemoteBuild - currentBuild > 5) {
-           _isUpdateRequired = true;
+          _isUpdateRequired = true;
         }
       }
-    } catch (e) {
+    } catch (_) {
       _isUpdateRequired = false;
     }
   }
@@ -86,7 +87,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
 
     for (int i = 0; i < stages.length; i++) {
       await _updateProgress(0.4 + (i + 1) * 0.15, stages[i]);
-      await Future.delayed(Duration(milliseconds: 700 + (i * 100)));
+      await Future.delayed(Duration(milliseconds: 400 + (i * 80)));
     }
   }
 
@@ -106,30 +107,57 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
     }
   }
 
+  Future<void> _openPlayStore() async {
+    final marketUri = Uri.parse(_playStoreMarketUrl);
+    final webUri = Uri.parse(_playStoreWebUrl);
+    try {
+      if (await canLaunchUrl(marketUri)) {
+        await launchUrl(marketUri, mode: LaunchMode.externalApplication);
+        return;
+      }
+    } catch (_) {}
+
+    try {
+      if (await canLaunchUrl(webUri)) {
+        await launchUrl(webUri, mode: LaunchMode.externalApplication);
+      }
+    } catch (_) {}
+  }
+
   void _showPlayStoreDialog() {
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (context) => AlertDialog(
         backgroundColor: const Color(0xFF13133A),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: const BorderSide(color: Colors.cyanAccent, width: 1)),
-        title: const Text("UPDATE REQUIRED", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 2)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: const BorderSide(color: Colors.cyanAccent, width: 1),
+        ),
+        title: const Text(
+          "UPDATE REQUIRED",
+          style: TextStyle(
+            color: Colors.white,
+            fontWeight: FontWeight.bold,
+            letterSpacing: 2,
+          ),
+        ),
         content: const Text(
-          "A major system update (v1.1.0) is available on the Play Store. Update now to continue the neon drift.",
+          "A major system update is available on Google Play. Update now to continue the neon drift.",
           style: TextStyle(color: Colors.white70),
         ),
         actions: [
           TextButton(
-            onPressed: () => _navigateToHome(), // Continue anyway for testing convenience
-            child: const Text("SKIP (DEV MODE)", style: TextStyle(color: Colors.white24)),
+            onPressed: () => _navigateToHome(),
+            child: const Text("SKIP", style: TextStyle(color: Colors.white38)),
           ),
           ElevatedButton(
-            onPressed: () async {
-              if (await canLaunchUrl(Uri.parse(_playStoreUrl))) {
-                await launchUrl(Uri.parse(_playStoreUrl));
-              }
-            },
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.cyanAccent.withAlpha(50), foregroundColor: Colors.cyanAccent),
+            onPressed: _openPlayStore,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.cyanAccent.withValues(alpha: 0.2),
+              foregroundColor: Colors.cyanAccent,
+              side: const BorderSide(color: Colors.cyanAccent),
+            ),
             child: const Text("UPDATE NOW"),
           ),
         ],
@@ -145,7 +173,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
           return FadeTransition(opacity: animation, child: child);
         },
-        transitionDuration: const Duration(milliseconds: 1000),
+        transitionDuration: const Duration(milliseconds: 800),
       ),
     );
   }
@@ -167,7 +195,10 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
             child: Container(
               decoration: BoxDecoration(
                 gradient: RadialGradient(
-                  colors: [Colors.cyanAccent.withAlpha(20), Colors.transparent],
+                  colors: [
+                    Colors.cyanAccent.withValues(alpha: 0.1),
+                    Colors.transparent,
+                  ],
                   radius: 1.2,
                 ),
               ),
@@ -188,13 +219,23 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                     height: 140,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      boxShadow: [BoxShadow(color: Colors.cyanAccent.withAlpha(80), blurRadius: 30, spreadRadius: 2)],
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.cyanAccent.withValues(alpha: 0.4),
+                          blurRadius: 30,
+                          spreadRadius: 2,
+                        ),
+                      ],
                     ),
                     child: ClipOval(
                       child: Image.asset(
                         'assets/images/splash.png',
                         fit: BoxFit.cover,
-                        errorBuilder: (context, e, s) => const Icon(Icons.blur_circular, color: Colors.cyanAccent, size: 80),
+                        errorBuilder: (context, e, s) => const Icon(
+                          Icons.blur_circular,
+                          color: Colors.cyanAccent,
+                          size: 80,
+                        ),
                       ),
                     ),
                   ),
@@ -202,7 +243,15 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                 const SizedBox(height: 40),
                 const Text(
                   "NEON ARCADE",
-                  style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w900, letterSpacing: 10, shadows: [Shadow(color: Colors.cyanAccent, blurRadius: 10)]),
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: 10,
+                    shadows: [
+                      Shadow(color: Colors.cyanAccent, blurRadius: 10),
+                    ],
+                  ),
                 ),
               ],
             ),
@@ -219,8 +268,23 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(_statusText, style: TextStyle(color: Colors.cyanAccent.withAlpha(200), fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
-                    Text("${(_progress * 100).toInt()}%", style: const TextStyle(color: Colors.white70, fontSize: 10, fontFamily: 'monospace')),
+                    Text(
+                      _statusText,
+                      style: TextStyle(
+                        color: Colors.cyanAccent.withValues(alpha: 0.8),
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                    Text(
+                      "${(_progress * 100).toInt()}%",
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 10,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 12),
@@ -229,7 +293,10 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                 Container(
                   height: 4,
                   width: double.infinity,
-                  decoration: BoxDecoration(color: Colors.white.withAlpha(15), borderRadius: BorderRadius.circular(2)),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                   child: Stack(
                     children: [
                       AnimatedContainer(
@@ -238,7 +305,13 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                         decoration: BoxDecoration(
                           color: Colors.cyanAccent,
                           borderRadius: BorderRadius.circular(2),
-                          boxShadow: [BoxShadow(color: Colors.cyanAccent.withAlpha(200), blurRadius: 8, spreadRadius: 1)],
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.cyanAccent.withValues(alpha: 0.8),
+                              blurRadius: 8,
+                              spreadRadius: 1,
+                            ),
+                          ],
                         ),
                       ),
                       // Sliding Tip
@@ -248,7 +321,13 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
                           width: 40,
                           height: 4,
                           decoration: BoxDecoration(
-                            gradient: LinearGradient(colors: [Colors.transparent, Colors.white.withAlpha(150), Colors.transparent]),
+                            gradient: LinearGradient(
+                              colors: [
+                                Colors.transparent,
+                                Colors.white.withValues(alpha: 0.6),
+                                Colors.transparent,
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -259,12 +338,19 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
             ),
           ),
 
-          const Positioned(
+          Positioned(
             bottom: 20,
             left: 0,
             right: 0,
             child: Center(
-              child: Text("BUILD: 1.0.0+6", style: TextStyle(color: Colors.white24, fontSize: 7, letterSpacing: 4)),
+              child: Text(
+                _versionText,
+                style: const TextStyle(
+                  color: Colors.white24,
+                  fontSize: 8,
+                  letterSpacing: 3,
+                ),
+              ),
             ),
           ),
         ],

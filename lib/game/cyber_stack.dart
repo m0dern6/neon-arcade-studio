@@ -26,6 +26,7 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
   double blockWidth = 200.0;
   double lastBlockX = 0;
   double speed = 3.0;
+  int _bestScore = 0;
 
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
@@ -34,6 +35,7 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
   final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
   final ValueNotifier<bool> _isStarted = ValueNotifier(false);
   final ValueNotifier<bool> _isPaused = ValueNotifier(false);
+  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
 
   final Random random = Random();
 
@@ -51,12 +53,18 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
       duration: const Duration(milliseconds: 1000),
     )..addListener(_update);
     _resetGame();
+    _loadBestScore();
+  }
+
+  Future<void> _loadBestScore() async {
+    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('cyber_stack');
   }
 
   void _resetGame() {
     _score.value = 0;
     _isGameOver.value = false;
     _isStarted.value = false;
+    _isNewBest.value = false;
     blockWidth = 200.0;
     currentBlockX = 0;
     lastBlockX = 0;
@@ -66,6 +74,8 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
 
   void _startGame() {
     _isStarted.value = true;
+    SettingsManager().triggerLightHaptic();
+    AudioManager().playSfx('start.mp3');
     _controller.repeat();
   }
 
@@ -98,6 +108,10 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
     _score.value++;
     speed += 0.2;
 
+    if (_score.value > _bestScore && _bestScore > 0) {
+      _isNewBest.value = true;
+    }
+
     stack.add(StackBlock(
       y: stack.length.toDouble(),
       x: currentBlockX,
@@ -108,13 +122,19 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
     if (stack.length > 8) stack.removeAt(0);
 
     AudioManager().playSfx('hit.mp3');
+    SettingsManager().triggerLightHaptic();
   }
 
   void _gameOver() {
     _isGameOver.value = true;
     AudioManager().playSfx('gameover.mp3');
+    SettingsManager().triggerHeavyHaptic();
     _controller.stop();
     DatabaseService(uid: widget.uid).updateScore('cyber_stack', _score.value);
+    if (_score.value > _bestScore) {
+      _bestScore = _score.value;
+      _isNewBest.value = true;
+    }
   }
 
   @override
@@ -124,18 +144,24 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
     _isGameOver.dispose();
     _isStarted.dispose();
     _isPaused.dispose();
+    _isNewBest.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
+    final isMusicEnabled = ref.watch(musicEnabledProvider);
+    final isSfxEnabled = ref.watch(sfxEnabledProvider);
+    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return PopScope(
       canPop: _isGameOver.value || !_isStarted.value,
       onPopInvokedWithResult: (didPop, result) {
         if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) _isPaused.value = true;
+        if (_isStarted.value && !_isGameOver.value) {
+          _isPaused.value = true;
+        }
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
@@ -170,17 +196,46 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                 child: Center(
                   child: ValueListenableBuilder<int>(
                     valueListenable: _score,
-                    builder: (context, score, _) => Text(
-                      '$score',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 48,
-                        fontWeight: FontWeight.bold,
-                        fontFamily: 'monospace',
-                        shadows: [
-                          Shadow(color: Colors.purpleAccent, blurRadius: 15)
-                        ],
-                      ),
+                    builder: (context, score, _) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$score',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 48,
+                            fontWeight: FontWeight.bold,
+                            fontFamily: 'monospace',
+                            shadows: [
+                              Shadow(color: Colors.purpleAccent, blurRadius: 15)
+                            ],
+                          ),
+                        ),
+                        ValueListenableBuilder<bool>(
+                          valueListenable: _isNewBest,
+                          builder: (context, isNew, _) {
+                            if (!isNew) return const SizedBox.shrink();
+                            return Container(
+                              margin: const EdgeInsets.only(top: 4),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: Colors.purpleAccent.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.purpleAccent),
+                              ),
+                              child: const Text(
+                                '★ NEW RECORD ★',
+                                style: TextStyle(
+                                  color: Colors.purpleAccent,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 2,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -197,12 +252,20 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                       return Center(
                         child: Container(
                           padding: const EdgeInsets.all(30),
+                          margin: const EdgeInsets.symmetric(horizontal: 30),
                           decoration: BoxDecoration(
-                            color: Colors.black.withAlpha(200),
-                            borderRadius: BorderRadius.circular(20),
+                            color: Colors.black.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(24),
                             border: Border.all(
-                                color: Colors.purpleAccent.withAlpha(100),
-                                width: 2),
+                              color: Colors.purpleAccent.withValues(alpha: 0.8),
+                              width: 2,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.purpleAccent.withValues(alpha: 0.3),
+                                blurRadius: 20,
+                              ),
+                            ],
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -213,17 +276,32 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                                   color: Colors.purpleAccent,
                                   fontSize: 28,
                                   fontWeight: FontWeight.bold,
-                                  letterSpacing: 2,
+                                  letterSpacing: 3,
                                 ),
                               ),
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
                                   valueListenable: _score,
-                                  builder: (context, score, _) => Text(
-                                    'Score: $score',
-                                    style: const TextStyle(
-                                        color: Colors.white, fontSize: 20),
+                                  builder: (context, score, _) => Column(
+                                    children: [
+                                      Text(
+                                        'Score: $score',
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 22,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                      if (_bestScore > 0)
+                                        Text(
+                                          'Best: $_bestScore',
+                                          style: const TextStyle(
+                                            color: Colors.white70,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
                               const SizedBox(height: 20),
@@ -231,15 +309,27 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                                 'Tap to stack the moving blocks.\nPrecision is everything!',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
-                                    color: Colors.white70, fontSize: 14),
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                  height: 1.4,
+                                ),
                               ),
-                              const SizedBox(height: 20),
-                              Text(
-                                gameOver ? 'TAP TO RETRY' : 'TAP TO START',
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
+                              const SizedBox(height: 24),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: Colors.purpleAccent.withValues(alpha: 0.2),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.purpleAccent),
+                                ),
+                                child: Text(
+                                  gameOver ? 'TAP TO RETRY' : 'TAP TO START',
+                                  style: const TextStyle(
+                                    color: Colors.purpleAccent,
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 2,
+                                  ),
                                 ),
                               ),
                             ],
@@ -253,8 +343,8 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
 
               // ── Back Button ───────────────────────────────────────────────
               Positioned(
-                top: 50,
-                left: 20,
+                top: 48,
+                left: 16,
                 child: IconButton(
                   icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
                   onPressed: () {
@@ -262,6 +352,25 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                       _isPaused.value = true;
                     } else {
                       Navigator.pop(context);
+                    }
+                  },
+                ),
+              ),
+
+              // ── Top-Right Pause Button ────────────────────────────────────
+              Positioned(
+                top: 48,
+                right: 16,
+                child: IconButton(
+                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () {
+                    if (_isStarted.value && !_isGameOver.value) {
+                      SettingsManager().triggerLightHaptic();
+                      _isPaused.value = true;
                     }
                   },
                 ),
@@ -275,20 +384,13 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                   return PauseOverlay(
                     onResume: () => _isPaused.value = false,
                     onHome: () => Navigator.pop(context),
-                    onToggleMusic: () {
-                      final enabled = !AudioManager().isMusicEnabled;
-                      AudioManager().toggleMusic(enabled);
-                      ref.read(musicEnabledProvider.notifier).setValue(enabled);
-                    },
-                    onToggleSfx: () {
-                      final enabled = !AudioManager().isSfxEnabled;
-                      AudioManager().toggleSfx(enabled);
-                      ref.read(sfxEnabledProvider.notifier).setValue(enabled);
-                    },
-                    onToggleGraphics: () =>
-                        ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: ref.read(musicEnabledProvider),
-                    isSfxEnabled: ref.read(sfxEnabledProvider),
+                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
+                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
+                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
+                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
+                    isMusicEnabled: isMusicEnabled,
+                    isSfxEnabled: isSfxEnabled,
+                    isHapticsEnabled: isHapticsEnabled,
                     graphicsQuality: graphicsQuality,
                   );
                 },
@@ -319,7 +421,6 @@ class StackPainter extends CustomPainter {
   final bool isStarted;
   final GraphicsQuality graphicsQuality;
 
-  // ── Cached border Paint ───────────────────────────────────────────────────
   static final Paint _borderPaint = Paint()
     ..color = Colors.white
     ..style = PaintingStyle.stroke
@@ -360,7 +461,7 @@ class StackPainter extends CustomPainter {
 
   void _drawNeonBlock(Canvas canvas, Rect rect, Color color, double opacity) {
     final paint = Paint()
-      ..color = color.withAlpha((opacity * 255).toInt())
+      ..color = color.withValues(alpha: opacity)
       ..style = PaintingStyle.fill;
 
     if (graphicsQuality != GraphicsQuality.low) {
@@ -371,7 +472,7 @@ class StackPainter extends CustomPainter {
         canvas.drawRRect(
           RRect.fromRectAndRadius(rect.inflate(2), const Radius.circular(6)),
           Paint()
-            ..color = color.withAlpha(50)
+            ..color = color.withValues(alpha: 0.2)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 20),
         );
       }
@@ -380,7 +481,7 @@ class StackPainter extends CustomPainter {
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect, const Radius.circular(4)), paint);
 
-    _borderPaint.color = Colors.white.withAlpha((opacity * 255).toInt());
+    _borderPaint.color = Colors.white.withValues(alpha: opacity);
     canvas.drawRRect(
         RRect.fromRectAndRadius(rect, const Radius.circular(4)), _borderPaint);
   }
