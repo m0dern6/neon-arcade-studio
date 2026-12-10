@@ -3,9 +3,10 @@ import 'package:games_services/games_services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart'; 
 import 'package:google_sign_in/google_sign_in.dart';
+import 'telemetry_service.dart';
 
 class AuthService {
-  final FirebaseAuth _auth = FirebaseAuth.instance;
+  FirebaseAuth get _auth => FirebaseAuth.instance;
   final ValueNotifier<bool> isSyncingProfile = ValueNotifier(false);
   final ValueNotifier<bool> isPgsLinked = ValueNotifier(false);
 
@@ -45,10 +46,21 @@ class AuthService {
           isPgsLinked.value = isUserLinkedWithPlayGames(user);
           // Try to sync Play Games silently
           await syncPlayGames(user, masterAccount.email, silentOnly: true);
+          await TelemetryService.instance.recordUserSignIn(
+            user,
+            isInteractiveSignIn: false,
+          );
         }
         return user;
       }
-      return _auth.currentUser;
+      final existing = _auth.currentUser;
+      if (existing != null) {
+        await TelemetryService.instance.recordUserSignIn(
+          existing,
+          isInteractiveSignIn: false,
+        );
+      }
+      return existing;
     } catch (e) {
       if (kDebugMode) debugPrint("AuthService: Silent initialization failed: $e");
       return _auth.currentUser;
@@ -76,6 +88,10 @@ class AuthService {
       if (user != null) {
         // After master login, attempt a SEAMLESS Play Games sync
         await syncPlayGames(user, masterAccount.email, silentOnly: false);
+        await TelemetryService.instance.recordUserSignIn(
+          user,
+          isInteractiveSignIn: true,
+        );
       }
       return user;
     } catch (e) {
@@ -132,6 +148,7 @@ class AuthService {
 
   Future<void> signOut() async {
     try {
+      await TelemetryService.instance.recordUserSignOut(_auth.currentUser?.uid);
       await _auth.signOut();
       await GoogleSignIn().signOut();
       isPgsLinked.value = false;

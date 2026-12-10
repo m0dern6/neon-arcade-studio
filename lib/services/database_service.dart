@@ -8,8 +8,8 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class DatabaseService {
-  final FirebaseFirestore _db = FirebaseFirestore.instance;
   final String? uid;
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
   static final StreamController<Map<String, int>> _guestScoreController = StreamController<Map<String, int>>.broadcast();
 
   static StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
@@ -35,7 +35,7 @@ class DatabaseService {
   DatabaseService({this.uid});
 
   // Collection reference
-  late final CollectionReference _scoresCollection = _db.collection('scores');
+  CollectionReference get _scoresCollection => _db.collection('scores');
 
   static Future<void> initializeSync() async {
     if (_syncInitialized) return;
@@ -62,9 +62,8 @@ class DatabaseService {
     // 1. Always update the local "contextual" score (either guest or specific user)
     final int localBest = await _saveLocalBestScore(gameId, score);
 
-    // 2. If no user is signed in, we only save to the general guest pool as well
+    // 2. If no user is signed in, _saveLocalBestScore already wrote _guestScoresKey
     if (uid == null) {
-      await _saveGuestScore(gameId, score);
       final guestData = await _readIntMap(_guestScoresKey);
       _guestScoreController.add(guestData);
       return;
@@ -245,15 +244,6 @@ class DatabaseService {
     map[gameId] = next;
     await _writeIntMap(key, map);
     return next;
-  }
-
-  Future<void> _saveGuestScore(String gameId, int score) async {
-    final map = await _readIntMap(_guestScoresKey);
-    final current = map[gameId] ?? 0;
-    if (score > current) {
-      map[gameId] = score;
-      await _writeIntMap(_guestScoresKey, map);
-    }
   }
 
   Future<void> _clearGuestScores() async {

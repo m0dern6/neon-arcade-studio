@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'firebase_options.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'screens/splash_screen.dart';
 import 'services/database_service.dart';
 import 'services/settings_manager.dart';
+import 'services/telemetry_service.dart';
 
 import 'game/audio_manager.dart';
 
@@ -29,6 +31,7 @@ void main() async {
   );
   await DatabaseService.initializeSync();
   await SettingsManager().init();
+  unawaited(TelemetryService.instance.initOnAppLaunch());
   runApp(const ProviderScope(child: NeonApp()));
 }
 
@@ -49,17 +52,20 @@ class _NeonAppState extends State<NeonApp> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    TelemetryService.instance.dispose();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.hidden) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      AudioManager().pauseMusic();
+      TelemetryService.instance.onAppLifecycleChanged(false);
+    } else if (state == AppLifecycleState.inactive) {
       AudioManager().pauseMusic();
     } else if (state == AppLifecycleState.resumed) {
       AudioManager().resumeMusic();
+      TelemetryService.instance.onAppLifecycleChanged(true, isResume: true);
     }
   }
 
