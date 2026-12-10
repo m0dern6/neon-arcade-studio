@@ -2,146 +2,169 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
-import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import 'arcade_game_mixin.dart';
 import 'audio_manager.dart';
-import '../widgets/pause_overlay.dart';
 
 class OrbitalStrikeGame extends ConsumerStatefulWidget {
   final String? uid;
   const OrbitalStrikeGame({super.key, this.uid});
+
+  static const double coreHitRadius = 29.0;
+  static const double shieldInterceptMin = 36.0;
+  static const double shieldInterceptMax = 52.0;
+
+  /// Angular shortest distance between two angles in `[0, pi]`.
+  @visibleForTesting
+  static double angularDistance(double a, double b) =>
+      atan2(sin(a - b), cos(a - b)).abs();
+
+  @visibleForTesting
+  static EnemyOutcome evaluateEnemyStep({
+    required double prevDistance,
+    required double nextDistance,
+    required double enemyAngle,
+    required double shieldAngle,
+    required double shieldWidth,
+    required bool alreadyPassedShield,
+  }) {
+    if (!alreadyPassedShield &&
+        prevDistance >= shieldInterceptMin &&
+        nextDistance <= shieldInterceptMax) {
+      final diff = angularDistance(shieldAngle, enemyAngle);
+      if (diff <= (shieldWidth / 2) + 0.14) {
+        return EnemyOutcome.blocked;
+      }
+    }
+
+    if (nextDistance <= coreHitRadius) {
+      return EnemyOutcome.coreBreached;
+    }
+
+    return EnemyOutcome.approaching;
+  }
 
   @override
   ConsumerState<OrbitalStrikeGame> createState() => _OrbitalStrikeGameState();
 }
 
 class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
+    with
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver,
+        ArcadeGameMixin<OrbitalStrikeGame> {
+  // ── Game constants ────────────────────────────────────────────────────────
+  static const double shieldInterceptMin =
+      OrbitalStrikeGame.shieldInterceptMin;
 
   // ── Game state ────────────────────────────────────────────────────────────
   double shieldAngle = 0;
   double shieldRotationDirection = 1.0;
   double shieldWidth = pi / 2;
   List<Enemy> enemies = [];
-  double spawnRate = 2000;
-  int _lastSpawnMs = 0;
-  int _bestScore = 0;
-
-  final ValueNotifier<int> _score = ValueNotifier(0);
-  final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
-  final ValueNotifier<bool> _isStarted = ValueNotifier(false);
-  final ValueNotifier<bool> _isPaused = ValueNotifier(false);
-  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
+  double _spawnIntervalSec = 1.8;
+  double _spawnTimerSec = 0.0;
 
   final Random random = Random();
 
   @override
+  String get gameId => 'orbital';
+
+  @override
+  String? get playerUid => widget.uid;
+
+  @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 1),
-    )..addListener(_update);
-    _loadBestScore();
-  }
-
-  Future<void> _loadBestScore() async {
-    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('orbital');
+    initArcadeLoop();
   }
 
   void _startGame() {
-    _score.value = 0;
-    _isGameOver.value = false;
-    _isStarted.value = true;
-    _isNewBest.value = false;
     enemies = [];
     shieldAngle = 0;
-    spawnRate = 2000;
-    _lastSpawnMs = DateTime.now().millisecondsSinceEpoch;
-    AudioManager().playSfx('start.mp3');
-    SettingsManager().triggerLightHaptic();
-    _controller.repeat();
+    shieldRotationDirection = 1.0;
+    shieldWidth = pi / 2;
+    _spawnIntervalSec = 1.8;
+    _spawnTimerSec = 1.35; // First threat arrives promptly
+    beginGameLoop();
   }
 
-  void _update() {
-    if (_isGameOver.value || !_isStarted.value || _isPaused.value) return;
+  @override
+  void onGameTick(double dt) {
+    if (dt <= 0) return;
 
-    final int score = _score.value;
+    final int score = scoreNotifier.value;
 
-    // Rotate shield
-    final double rotationSpeed = 0.08 + (score * 0.002);
-    shieldAngle += rotationSpeed * shieldRotationDirection;
+    // Rotate shield with smooth, readable speed cap
+    final double rotationSpeed = (3.8 + score * 0.045).clamp(3.8, 6.4); // rad/s
+    shieldAngle += rotationSpeed * shieldRotationDirection * dt;
 
-    // Dynamic shield width
-    shieldWidth = (pi / 2) - (score * 0.01).clamp(0, pi / 4);
+    // Dynamic shield width (90 deg down to 50 deg)
+    shieldWidth = ((pi / 2) - (score * 0.008)).clamp(pi / 3.6, pi / 2);
 
-    // Move enemies
-    for (final enemy in enemies) {
-      enemy.distance -= (2.0 + (score / 8) + (random.nextDouble() * (score / 20)));
-    }
-
-    _checkCollisions();
-
-    // Spawn enemies
-    final int nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - _lastSpawnMs > spawnRate) {
-      enemies.add(Enemy(angle: random.nextDouble() * 2 * pi, distance: 400));
-
-      if (score >= 15 && random.nextDouble() < 0.2) {
-        enemies.add(Enemy(
-          angle: (enemies.last.angle + pi) % (2 * pi),
-          distance: 450,
-        ));
-      }
-
-      _lastSpawnMs = nowMs;
-      if (spawnRate > 450) spawnRate -= 35;
-    }
-  }
-
-  void _checkCollisions() {
+    // Move enemies deterministically and evaluate intercept/breach
     final List<Enemy> toRemove = [];
     for (final enemy in enemies) {
-      if (enemy.distance < 45) {
-        double normShield = shieldAngle % (2 * pi);
-        double normEnemy = enemy.angle % (2 * pi);
-        double diff = (normShield - normEnemy).abs();
-        if (diff > pi) diff = 2 * pi - diff;
+      final prevDist = enemy.distance;
+      enemy.distance -= enemy.speed * dt;
 
-        if (diff < shieldWidth / 2) {
-          _score.value++;
-          if (_score.value > _bestScore && _bestScore > 0) {
-            _isNewBest.value = true;
-          }
-          toRemove.add(enemy);
-          AudioManager().playSfx('hit.mp3');
-          SettingsManager().triggerLightHaptic();
-        } else {
-          _gameOver();
-          return;
-        }
+      final outcome = OrbitalStrikeGame.evaluateEnemyStep(
+        prevDistance: prevDist,
+        nextDistance: enemy.distance,
+        enemyAngle: enemy.angle,
+        shieldAngle: shieldAngle,
+        shieldWidth: shieldWidth,
+        alreadyPassedShield: enemy.passedShield,
+      );
+
+      if (outcome == EnemyOutcome.blocked) {
+        addScore(1);
+        toRemove.add(enemy);
+        AudioManager().playSfx('hit.mp3');
+        SettingsManager().triggerLightHaptic();
+      } else if (outcome == EnemyOutcome.coreBreached) {
+        triggerGameOver();
+        return;
+      } else if (enemy.distance < shieldInterceptMin) {
+        enemy.passedShield = true;
       }
     }
     enemies.removeWhere(toRemove.contains);
-  }
 
-  void _gameOver() {
-    _isGameOver.value = true;
-    AudioManager().playSfx('gameover.mp3');
-    SettingsManager().triggerHeavyHaptic();
-    _controller.stop();
-    DatabaseService(uid: widget.uid).updateScore('orbital', _score.value);
-    if (_score.value > _bestScore) {
-      _bestScore = _score.value;
-      _isNewBest.value = true;
+    // Spawn enemies on pausable dt timer
+    _spawnTimerSec += dt;
+    if (_spawnTimerSec >= _spawnIntervalSec) {
+      final double baseAngle = random.nextDouble() * 2 * pi;
+      final double enemySpeed =
+          (120.0 + score * 2.4 + random.nextDouble() * 18.0).clamp(120.0, 285.0);
+      const double spawnDist = 390.0;
+
+      enemies.add(Enemy(
+        angle: baseAngle,
+        distance: spawnDist,
+        speed: enemySpeed,
+      ));
+
+      // Opposite-angle pair spaced so 180-deg shield rotation is always physically possible
+      if (score >= 15 && random.nextDouble() < 0.22) {
+        final double rotationTimeForPi = pi / rotationSpeed;
+        final double extraDist = enemySpeed * rotationTimeForPi * 1.25;
+        enemies.add(Enemy(
+          angle: (baseAngle + pi) % (2 * pi),
+          distance: spawnDist + extraDist,
+          speed: enemySpeed,
+        ));
+      }
+
+      _spawnTimerSec = 0.0;
+      _spawnIntervalSec = (_spawnIntervalSec - 0.032).clamp(0.55, 1.8);
     }
   }
 
   void _onTap() {
-    if (_isPaused.value) return;
-    if (!_isStarted.value || _isGameOver.value) {
-      _startGame();
+    if (isPausedNotifier.value) return;
+    if (!isStartedNotifier.value || isGameOverNotifier.value) {
+      if (canStartOrRetry) _startGame();
     } else {
       shieldRotationDirection = -shieldRotationDirection;
       AudioManager().playSfx('jump.mp3');
@@ -151,39 +174,29 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
 
   @override
   void dispose() {
-    _controller.dispose();
-    _score.dispose();
-    _isGameOver.dispose();
-    _isStarted.dispose();
-    _isPaused.dispose();
-    _isNewBest.dispose();
+    disposeArcadeLoop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
-    final isMusicEnabled = ref.watch(musicEnabledProvider);
-    final isSfxEnabled = ref.watch(sfxEnabledProvider);
-    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
-    return PopScope(
-      canPop: _isGameOver.value || !_isStarted.value,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) {
-          _isPaused.value = true;
-        }
-      },
+    return buildArcadePopScope(
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
-          onTap: _onTap,
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => _onTap(),
           child: Stack(
             children: [
               // ── Game Canvas ───────────────────────────────────────────────
               AnimatedBuilder(
-                animation: _controller,
+                animation: Listenable.merge([
+                  arcadeController,
+                  isStartedNotifier,
+                  isGameOverNotifier,
+                ]),
                 builder: (context, _) {
                   return RepaintBoundary(
                     child: CustomPaint(
@@ -191,7 +204,7 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                         shieldAngle: shieldAngle,
                         shieldWidth: shieldWidth,
                         enemies: enemies,
-                        isGameOver: _isGameOver.value,
+                        isGameOver: isGameOverNotifier.value,
                         graphicsQuality: graphicsQuality,
                       ),
                       size: Size.infinite,
@@ -202,12 +215,12 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
 
               // ── Score ─────────────────────────────────────────────────────
               Positioned(
-                top: 60,
+                top: 52,
                 left: 0,
                 right: 0,
                 child: Center(
                   child: ValueListenableBuilder<int>(
-                    valueListenable: _score,
+                    valueListenable: scoreNotifier,
                     builder: (context, score, _) => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -218,16 +231,19 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                             fontSize: 48,
                             fontWeight: FontWeight.bold,
                             fontFamily: 'monospace',
-                            shadows: [Shadow(color: Colors.pinkAccent, blurRadius: 15)],
+                            shadows: [
+                              Shadow(color: Colors.pinkAccent, blurRadius: 15)
+                            ],
                           ),
                         ),
                         ValueListenableBuilder<bool>(
-                          valueListenable: _isNewBest,
+                          valueListenable: isNewBestNotifier,
                           builder: (context, isNew, _) {
                             if (!isNew) return const SizedBox.shrink();
                             return Container(
                               margin: const EdgeInsets.only(top: 4),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 2),
                               decoration: BoxDecoration(
                                 color: Colors.pinkAccent.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(8),
@@ -253,10 +269,10 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
 
               // ── Start / Game-over overlay ─────────────────────────────────
               ValueListenableBuilder<bool>(
-                valueListenable: _isStarted,
+                valueListenable: isStartedNotifier,
                 builder: (context, started, _) {
                   return ValueListenableBuilder<bool>(
-                    valueListenable: _isGameOver,
+                    valueListenable: isGameOverNotifier,
                     builder: (context, gameOver, _) {
                       if (started && !gameOver) return const SizedBox.shrink();
                       return Center(
@@ -267,7 +283,8 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                             color: Colors.black.withValues(alpha: 0.85),
                             borderRadius: BorderRadius.circular(24),
                             border: Border.all(
-                                color: Colors.pinkAccent.withValues(alpha: 0.8), width: 2),
+                                color: Colors.pinkAccent.withValues(alpha: 0.8),
+                                width: 2),
                             boxShadow: [
                               BoxShadow(
                                 color: Colors.pinkAccent.withValues(alpha: 0.3),
@@ -290,7 +307,7 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
-                                  valueListenable: _score,
+                                  valueListenable: scoreNotifier,
                                   builder: (context, score, _) => Column(
                                     children: [
                                       Text(
@@ -301,9 +318,9 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
-                                      if (_bestScore > 0)
+                                      if (bestScore > 0)
                                         Text(
-                                          'Best: $_bestScore',
+                                          'Best: $bestScore',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 14,
@@ -324,7 +341,8 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                               ),
                               const SizedBox(height: 24),
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 10),
                                 decoration: BoxDecoration(
                                   color: Colors.pinkAccent.withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(12),
@@ -349,60 +367,8 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
                 },
               ),
 
-              // ── Back Button ───────────────────────────────────────────────
-              Positioned(
-                top: 48,
-                left: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      _isPaused.value = true;
-                    } else {
-                      Navigator.pop(context);
-                    }
-                  },
-                ),
-              ),
-
-              // ── Top-Right Pause Button ────────────────────────────────────
-              Positioned(
-                top: 48,
-                right: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      SettingsManager().triggerLightHaptic();
-                      _isPaused.value = true;
-                    }
-                  },
-                ),
-              ),
-
-              // ── Pause overlay ─────────────────────────────────────────────
-              ValueListenableBuilder<bool>(
-                valueListenable: _isPaused,
-                builder: (context, paused, _) {
-                  if (!paused) return const SizedBox.shrink();
-                  return PauseOverlay(
-                    onResume: () => _isPaused.value = false,
-                    onHome: () => Navigator.pop(context),
-                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
-                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
-                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: isMusicEnabled,
-                    isSfxEnabled: isSfxEnabled,
-                    isHapticsEnabled: isHapticsEnabled,
-                    graphicsQuality: graphicsQuality,
-                  );
-                },
-              ),
+              ...buildTopControls(context),
+              buildPauseOverlayLayer(),
             ],
           ),
         ),
@@ -411,10 +377,19 @@ class _OrbitalStrikeGameState extends ConsumerState<OrbitalStrikeGame>
   }
 }
 
+enum EnemyOutcome { approaching, blocked, coreBreached }
+
 class Enemy {
-  double angle;
+  final double angle;
+  final double speed;
   double distance;
-  Enemy({required this.angle, required this.distance});
+  bool passedShield = false;
+
+  Enemy({
+    required this.angle,
+    required this.distance,
+    this.speed = 120.0,
+  });
 }
 
 class OrbitalPainter extends CustomPainter {
@@ -459,7 +434,8 @@ class OrbitalPainter extends CustomPainter {
           center,
           30,
           Paint()
-            ..color = (isGameOver ? Colors.red : Colors.pink).withValues(alpha: 0.4)
+            ..color =
+                (isGameOver ? Colors.red : Colors.pink).withValues(alpha: 0.4)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 20),
         );
       }
@@ -501,7 +477,6 @@ class OrbitalPainter extends CustomPainter {
       shieldPaint,
     );
 
-    // Shield inner line
     canvas.drawArc(
       Rect.fromCircle(center: center, radius: 45),
       shieldAngle - shieldWidth / 2,
@@ -514,7 +489,7 @@ class OrbitalPainter extends CustomPainter {
         ..strokeCap = StrokeCap.round,
     );
 
-    // Enemies
+    // Enemies + off-screen edge warning indicators
     final enemyPaint = Paint()..color = Colors.amberAccent;
     if (graphicsQuality != GraphicsQuality.low) {
       enemyPaint.maskFilter = MaskFilter.blur(BlurStyle.normal,
@@ -524,6 +499,17 @@ class OrbitalPainter extends CustomPainter {
     for (final enemy in enemies) {
       final ex = center.dx + cos(enemy.angle) * enemy.distance;
       final ey = center.dy + sin(enemy.angle) * enemy.distance;
+
+      if (ex < 12 || ex > size.width - 12 || ey < 12 || ey > size.height - 12) {
+        final ix = ex.clamp(14.0, max(14.0, size.width - 14.0)).toDouble();
+        final iy = ey.clamp(14.0, max(14.0, size.height - 14.0)).toDouble();
+        canvas.drawCircle(
+          Offset(ix, iy),
+          5,
+          Paint()..color = Colors.amberAccent.withValues(alpha: 0.55),
+        );
+      }
+
       canvas.drawCircle(Offset(ex, ey), 8, enemyPaint);
       canvas.drawCircle(Offset(ex, ey), 4, _enemyCore);
 
@@ -541,11 +527,5 @@ class OrbitalPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant OrbitalPainter old) {
-    return old.shieldAngle != shieldAngle ||
-        old.shieldWidth != shieldWidth ||
-        old.isGameOver != isGameOver ||
-        old.graphicsQuality != graphicsQuality ||
-        old.enemies.length != enemies.length;
-  }
+  bool shouldRepaint(covariant OrbitalPainter old) => true;
 }

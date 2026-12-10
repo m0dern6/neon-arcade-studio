@@ -2,44 +2,95 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
-import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import 'arcade_game_mixin.dart';
 import 'audio_manager.dart';
-import '../widgets/pause_overlay.dart';
 
 class NeonGravityGame extends ConsumerStatefulWidget {
   final String? uid;
   const NeonGravityGame({super.key, this.uid});
+
+  static const double laneOffset = 80.0;
+
+  /// Tapered triangle-vs-player collision check matching visual spike geometry.
+  @visibleForTesting
+  static bool checkSpikeCollision({
+    required double playerX,
+    required double playerYNorm,
+    required double centerY,
+    required List<Obstacle> obstacles,
+  }) {
+    final double pY = centerY + (playerYNorm * laneOffset);
+    const double playerHalfSize = 13.0; // Forgiving core of 32x32 visual cube
+    const double spikeHalfBase = 20.0;
+    const double spikeHeight = 35.0;
+
+    for (final obs in obstacles) {
+      final double baseY =
+          centerY + (obs.isTop ? -laneOffset - 20 : laneOffset + 20);
+      final double tipY =
+          obs.isTop ? baseY + spikeHeight : baseY - spikeHeight;
+
+      final double minSpikeY = min(baseY, tipY);
+      final double maxSpikeY = max(baseY, tipY);
+
+      final double playerTop = pY - playerHalfSize;
+      final double playerBottom = pY + playerHalfSize;
+
+      if (playerBottom < minSpikeY || playerTop > maxSpikeY) {
+        continue;
+      }
+
+      // Compute deepest vertical penetration into the triangle to get spike width
+      final double closestToBaseY =
+          obs.isTop ? max(playerTop, baseY) : min(playerBottom, baseY);
+      final double distFromTip =
+          (closestToBaseY - tipY).abs().clamp(0.0, spikeHeight);
+      final double spikeHalfWidthAtY =
+          spikeHalfBase * (distFromTip / spikeHeight);
+
+      if ((playerX - obs.x).abs() < spikeHalfWidthAtY + playerHalfSize - 2.0) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   @override
   ConsumerState<NeonGravityGame> createState() => _NeonGravityGameState();
 }
 
 class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
+    with
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver,
+        ArcadeGameMixin<NeonGravityGame> {
+  // ── Game constants ────────────────────────────────────────────────────────
+  static const double _laneOffset = NeonGravityGame.laneOffset;
+  static const double _playerX = 50.0;
+  static const double _baseSpeed = 300.0; // px/sec (5.0 * 60)
+  static const double _maxSpeed = 680.0; // px/sec
 
   // ── Game state ────────────────────────────────────────────────────────────
-  double playerY = 0;
+  double playerY = 1;
   double playerTargetY = 1;
-  double playerX = 50;
   List<Offset> trail = [];
   List<Obstacle> obstacles = [];
-  double speed = 5.0;
-  int _lastObstacleMs = 0;
-  int _bestScore = 0;
+  double _spawnTimer = 0.0;
+  double _nextSpawnDelay = 0.7;
+  double _elapsedSeconds = 0.0;
 
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
   double _screenHeight = 0;
 
-  final ValueNotifier<int> _score = ValueNotifier(0);
-  final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
-  final ValueNotifier<bool> _isStarted = ValueNotifier(false);
-  final ValueNotifier<bool> _isPaused = ValueNotifier(false);
-  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
-
   final Random random = Random();
+
+  @override
+  String get gameId => 'neon_gravity';
+
+  @override
+  String? get playerUid => widget.uid;
 
   @override
   void didChangeDependencies() {
@@ -52,50 +103,45 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1000),
-    )..addListener(_update);
-    _loadBestScore();
-  }
-
-  Future<void> _loadBestScore() async {
-    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('neon_gravity');
+    initArcadeLoop();
   }
 
   void _startGame() {
-    _score.value = 0;
-    _isGameOver.value = false;
-    _isStarted.value = true;
-    _isNewBest.value = false;
     playerY = 1;
     playerTargetY = 1;
     obstacles = [];
     trail = [];
-    speed = 5.0;
-    _lastObstacleMs = DateTime.now().millisecondsSinceEpoch;
-    AudioManager().playSfx('start.mp3');
-    SettingsManager().triggerLightHaptic();
-    _controller.repeat();
+    _spawnTimer = 0.0;
+    _nextSpawnDelay = 0.65;
+    _elapsedSeconds = 0.0;
+    beginGameLoop();
   }
 
-  void _update() {
-    if (_isGameOver.value || !_isStarted.value || _isPaused.value) return;
+  @override
+  void onGameTick(double dt) {
+    if (dt <= 0 || _screenWidth <= 0 || _screenHeight <= 0) return;
 
-    // Smooth player movement
-    playerY += (playerTargetY - playerY) * 0.15;
+    _elapsedSeconds += dt;
 
-    // Update trail
-    const laneOffset = 80.0;
-    final pY = (_screenHeight / 2) + (playerY * laneOffset);
-    trail.insert(0, Offset(playerX, pY));
-    if (trail.length > 15) trail.removeLast();
+    // Frame-rate independent smooth lane transition
+    playerY += (playerTargetY - playerY) * (1.0 - exp(-14.0 * dt));
+
+    final int level = (scoreNotifier.value / 10).floor();
+    final double dynamicSpeed =
+        (_baseSpeed + (level * 32.0)).clamp(_baseSpeed, _maxSpeed);
+
+    // Scroll existing trail behind player so it forms a true jet stream
+    final double pY = (_screenHeight / 2) + (playerY * _laneOffset);
+    for (int i = 0; i < trail.length; i++) {
+      trail[i] = Offset(trail[i].dx - dynamicSpeed * dt, trail[i].dy);
+    }
+    trail.removeWhere((p) => p.dx < -30);
+    trail.insert(0, Offset(_playerX, pY));
+    if (trail.length > 18) trail.removeLast();
 
     // Move obstacles
-    final int level = (_score.value / 10).floor();
-    final double dynamicSpeed = speed + (level * 0.8);
     for (final obs in obstacles) {
-      obs.x -= dynamicSpeed;
+      obs.x -= dynamicSpeed * dt;
     }
 
     // Remove off-screen obstacles and update score
@@ -108,61 +154,45 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
       return false;
     });
     if (scored > 0) {
-      _score.value += scored;
-      if (_score.value > _bestScore && _bestScore > 0) {
-        _isNewBest.value = true;
-      }
+      addScore(scored);
     }
 
-    // Spawn new obstacles
-    final double spawnInterval = (1600 / (1 + (level * 0.25))).clamp(400, 2000);
-    final int nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (nowMs - _lastObstacleMs > spawnInterval) {
-      obstacles.add(Obstacle(x: _screenWidth + 50, isTop: random.nextBool()));
+    // Spawn new obstacles with fair double-obstacle spacing
+    _spawnTimer += dt;
+    if (_spawnTimer >= _nextSpawnDelay) {
+      final bool firstIsTop = random.nextBool();
+      obstacles.add(Obstacle(x: _screenWidth + 50, isTop: firstIsTop));
 
-      // Rare double-obstacle for level 2+
-      if (level >= 2 && random.nextDouble() < (level * 0.08).clamp(0, 0.4)) {
+      double extraDelay = 0.0;
+      if (level >= 2 && random.nextDouble() < (level * 0.08).clamp(0.0, 0.4)) {
+        final double doubleGap = max(175.0, dynamicSpeed * 0.35);
         obstacles.add(Obstacle(
-          x: _screenWidth + 180,
-          isTop: !obstacles.last.isTop,
+          x: _screenWidth + 50 + doubleGap,
+          isTop: !firstIsTop,
         ));
+        extraDelay = doubleGap / dynamicSpeed;
       }
-      _lastObstacleMs = nowMs;
+
+      _spawnTimer = 0.0;
+      final double baseInterval =
+          (1.6 / (1 + (level * 0.22))).clamp(0.50, 1.8);
+      _nextSpawnDelay = baseInterval + extraDelay;
     }
 
-    _checkCollision();
-  }
-
-  void _checkCollision() {
-    final double pX = playerX;
-    final double pY = (_screenHeight / 2) + (playerY * 80);
-
-    for (final obs in obstacles) {
-      final double dx = (pX - obs.x).abs();
-      final double dy = (pY - ((_screenHeight / 2) + (obs.isTop ? -80 : 80))).abs();
-      if (dx < 40 && dy < 30) {
-        _gameOver();
-        break;
-      }
-    }
-  }
-
-  void _gameOver() {
-    _isGameOver.value = true;
-    AudioManager().playSfx('gameover.mp3');
-    SettingsManager().triggerHeavyHaptic();
-    _controller.stop();
-    DatabaseService(uid: widget.uid).updateScore('neon_gravity', _score.value);
-    if (_score.value > _bestScore) {
-      _bestScore = _score.value;
-      _isNewBest.value = true;
+    if (NeonGravityGame.checkSpikeCollision(
+      playerX: _playerX,
+      playerYNorm: playerY,
+      centerY: _screenHeight / 2,
+      obstacles: obstacles,
+    )) {
+      triggerGameOver();
     }
   }
 
   void _onTap() {
-    if (_isPaused.value) return;
-    if (!_isStarted.value || _isGameOver.value) {
-      _startGame();
+    if (isPausedNotifier.value) return;
+    if (!isStartedNotifier.value || isGameOverNotifier.value) {
+      if (canStartOrRetry) _startGame();
     } else {
       playerTargetY = -playerTargetY;
       AudioManager().playSfx('jump.mp3');
@@ -172,49 +202,39 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
 
   @override
   void dispose() {
-    _controller.dispose();
-    _score.dispose();
-    _isGameOver.dispose();
-    _isStarted.dispose();
-    _isPaused.dispose();
-    _isNewBest.dispose();
+    disposeArcadeLoop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
-    final isMusicEnabled = ref.watch(musicEnabledProvider);
-    final isSfxEnabled = ref.watch(sfxEnabledProvider);
-    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
-    return PopScope(
-      canPop: _isGameOver.value || !_isStarted.value,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) {
-          _isPaused.value = true;
-        }
-      },
+    return buildArcadePopScope(
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
-          onTap: _onTap,
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => _onTap(),
           child: Stack(
             children: [
               // ── Game Canvas ───────────────────────────────────────────────
               AnimatedBuilder(
-                animation: _controller,
+                animation: Listenable.merge([
+                  arcadeController,
+                  isStartedNotifier,
+                  isGameOverNotifier,
+                ]),
                 builder: (context, _) {
                   return RepaintBoundary(
                     child: CustomPaint(
                       painter: NeonPainter(
                         playerY: playerY,
-                        playerX: playerX,
+                        playerX: _playerX,
                         obstacles: obstacles,
                         graphicsQuality: graphicsQuality,
                         trail: trail,
-                        animationValue: _controller.value,
+                        elapsedSeconds: _elapsedSeconds,
                       ),
                       size: Size.infinite,
                     ),
@@ -224,12 +244,12 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
 
               // ── Score ─────────────────────────────────────────────────────
               Positioned(
-                top: 60,
+                top: 52,
                 left: 0,
                 right: 0,
                 child: Center(
                   child: ValueListenableBuilder<int>(
-                    valueListenable: _score,
+                    valueListenable: scoreNotifier,
                     builder: (context, score, _) => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -240,16 +260,19 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                             fontSize: 48,
                             fontWeight: FontWeight.bold,
                             fontFamily: 'monospace',
-                            shadows: [Shadow(color: Colors.cyan, blurRadius: 10)],
+                            shadows: [
+                              Shadow(color: Colors.cyan, blurRadius: 10)
+                            ],
                           ),
                         ),
                         ValueListenableBuilder<bool>(
-                          valueListenable: _isNewBest,
+                          valueListenable: isNewBestNotifier,
                           builder: (context, isNew, _) {
                             if (!isNew) return const SizedBox.shrink();
                             return Container(
                               margin: const EdgeInsets.only(top: 4),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 2),
                               decoration: BoxDecoration(
                                 color: Colors.cyanAccent.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(8),
@@ -275,16 +298,16 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
 
               // ── Start / Game-over overlay ─────────────────────────────────
               ValueListenableBuilder<bool>(
-                valueListenable: _isStarted,
+                valueListenable: isStartedNotifier,
                 builder: (context, started, _) {
                   return ValueListenableBuilder<bool>(
-                    valueListenable: _isGameOver,
+                    valueListenable: isGameOverNotifier,
                     builder: (context, gameOver, _) {
                       if (started && !gameOver) return const SizedBox.shrink();
                       return Center(
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 40, vertical: 30),
+                              horizontal: 34, vertical: 30),
                           margin: const EdgeInsets.symmetric(horizontal: 30),
                           decoration: BoxDecoration(
                             color: const Color(0xFF0D0D2B).withValues(alpha: 0.9),
@@ -332,7 +355,7 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                               if (gameOver) ...[
                                 const SizedBox(height: 8),
                                 ValueListenableBuilder<int>(
-                                  valueListenable: _score,
+                                  valueListenable: scoreNotifier,
                                   builder: (context, score, _) => Column(
                                     children: [
                                       Text(
@@ -343,9 +366,9 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
-                                      if (_bestScore > 0)
+                                      if (bestScore > 0)
                                         Text(
-                                          'Best: $_bestScore',
+                                          'Best: $bestScore',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 14,
@@ -355,22 +378,39 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                                   ),
                                 ),
                               ],
-                              const SizedBox(height: 24),
+                              const SizedBox(height: 16),
+                              const Text(
+                                'Tap anywhere to flip gravity between tracks.\nDodge incoming red cyber spikes!',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 14,
+                                  height: 1.4,
+                                ),
+                              ),
+                              const SizedBox(height: 22),
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 10),
                                 decoration: BoxDecoration(
-                                  color: (gameOver ? Colors.redAccent : Colors.cyanAccent)
+                                  color: (gameOver
+                                          ? Colors.redAccent
+                                          : Colors.cyanAccent)
                                       .withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(12),
                                   border: Border.all(
-                                      color: gameOver ? Colors.redAccent : Colors.cyanAccent),
+                                      color: gameOver
+                                          ? Colors.redAccent
+                                          : Colors.cyanAccent),
                                 ),
                                 child: Text(
                                   gameOver
                                       ? 'TAP TO RETRY'
                                       : 'TAP TO INITIALIZE',
                                   style: TextStyle(
-                                    color: gameOver ? Colors.redAccent : Colors.cyanAccent,
+                                    color: gameOver
+                                        ? Colors.redAccent
+                                        : Colors.cyanAccent,
                                     fontSize: 14,
                                     letterSpacing: 3,
                                     fontWeight: FontWeight.w900,
@@ -386,61 +426,8 @@ class _NeonGravityGameState extends ConsumerState<NeonGravityGame>
                 },
               ),
 
-              // ── Back Button ───────────────────────────────────────────────
-              Positioned(
-                top: 48,
-                left: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new,
-                      color: Colors.white),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      _isPaused.value = true;
-                    } else {
-                      Navigator.pop(context);
-                    }
-                  },
-                ),
-              ),
-
-              // ── Top-Right Pause Button ────────────────────────────────────
-              Positioned(
-                top: 48,
-                right: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      SettingsManager().triggerLightHaptic();
-                      _isPaused.value = true;
-                    }
-                  },
-                ),
-              ),
-
-              // ── Pause overlay ─────────────────────────────────────────────
-              ValueListenableBuilder<bool>(
-                valueListenable: _isPaused,
-                builder: (context, paused, _) {
-                  if (!paused) return const SizedBox.shrink();
-                  return PauseOverlay(
-                    onResume: () => _isPaused.value = false,
-                    onHome: () => Navigator.pop(context),
-                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
-                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
-                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: isMusicEnabled,
-                    isSfxEnabled: isSfxEnabled,
-                    isHapticsEnabled: isHapticsEnabled,
-                    graphicsQuality: graphicsQuality,
-                  );
-                },
-              ),
+              ...buildTopControls(context),
+              buildPauseOverlayLayer(),
             ],
           ),
         ),
@@ -461,7 +448,7 @@ class NeonPainter extends CustomPainter {
   final List<Obstacle> obstacles;
   final GraphicsQuality graphicsQuality;
   final List<Offset> trail;
-  final double animationValue;
+  final double elapsedSeconds;
 
   NeonPainter({
     required this.playerY,
@@ -469,21 +456,20 @@ class NeonPainter extends CustomPainter {
     required this.obstacles,
     required this.graphicsQuality,
     required this.trail,
-    required this.animationValue,
+    required this.elapsedSeconds,
   });
 
   @override
   void paint(Canvas canvas, Size size) {
     final centerY = size.height / 2;
     const laneOffset = 80.0;
-    final double time = animationValue * 1000;
 
     // ── 0. Moving Grid Background ─────────────────────────────────────────
     final gridPaint = Paint()
       ..color = Colors.cyan.withValues(alpha: 0.08)
       ..strokeWidth = 1;
 
-    final double offsetX = (time * 0.1) % 40;
+    final double offsetX = (elapsedSeconds * 100.0) % 40;
     for (double x = -offsetX; x < size.width; x += 40) {
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
     }
@@ -614,21 +600,14 @@ class NeonPainter extends CustomPainter {
       ..strokeWidth = 1.2;
 
     for (int i = 0; i < 8; i++) {
-      final double lx = (time * 0.4 + i * 200) % size.width;
+      final double lx = (elapsedSeconds * 400.0 + i * 200) % size.width;
       final double ly =
-          (i * size.height / 8 + (sin(time * 0.001 + i) * 20)) % size.height;
+          (i * size.height / 8 + (sin(elapsedSeconds + i) * 20)) % size.height;
       canvas.drawLine(Offset(size.width - lx, ly),
           Offset(size.width - lx - 40, ly), speedLinePaint);
     }
   }
 
   @override
-  bool shouldRepaint(covariant NeonPainter old) {
-    return old.playerY != playerY ||
-        old.playerX != playerX ||
-        old.animationValue != animationValue ||
-        old.graphicsQuality != graphicsQuality ||
-        old.obstacles.length != obstacles.length ||
-        old.trail.length != trail.length;
-  }
+  bool shouldRepaint(covariant NeonPainter old) => true;
 }

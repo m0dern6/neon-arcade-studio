@@ -12,21 +12,25 @@ class AudioManager {
     _isSfxEnabled = SettingsManager().isSfxEnabled;
 
     // Set global context to allow mixing (prevents one sound from cutting off another)
-    AudioPlayer.global.setAudioContext(
-      AudioContext(
-        android: AudioContextAndroid(
-          usageType: AndroidUsageType.game,
-          audioFocus: AndroidAudioFocus.gainTransientMayDuck,
+    try {
+      AudioPlayer.global.setAudioContext(
+        AudioContext(
+          android: AudioContextAndroid(
+            usageType: AndroidUsageType.game,
+            audioFocus: AndroidAudioFocus.gainTransientMayDuck,
+          ),
+          iOS: AudioContextIOS(
+            category: AVAudioSessionCategory.ambient, // Ambient allows mixing
+          ),
         ),
-        iOS: AudioContextIOS(
-          category: AVAudioSessionCategory.ambient, // Ambient allows mixing
-        ),
-      ),
-    );
+      ).catchError((_) {});
+    } catch (_) {}
 
     // Pre-initialize a pool for SFX to prevent lags and memory leaks
     for (int i = 0; i < _poolSize; i++) {
-      _sfxPool.add(AudioPlayer());
+      try {
+        _sfxPool.add(AudioPlayer());
+      } catch (_) {}
     }
   }
 
@@ -44,16 +48,15 @@ class AudioManager {
   bool get isSfxEnabled => _isSfxEnabled;
 
   Future<void> playMusic(String fileName) async {
-    _currentMusicFile = fileName;
-    if (!_isMusicEnabled) return;
-
     // Safety check: if it's already playing, just ensure it's not paused
-    if (_musicPlayer.state == PlayerState.playing &&
-        _currentMusicFile == fileName) {
-      return;
-    }
-
     try {
+      if (_musicPlayer.state == PlayerState.playing &&
+          _currentMusicFile == fileName) {
+        return;
+      }
+      _currentMusicFile = fileName;
+      if (!_isMusicEnabled) return;
+
       await _musicPlayer.setReleaseMode(ReleaseMode.loop);
       await _musicPlayer.play(AssetSource('audio/$fileName'));
     } catch (e) {
@@ -62,26 +65,32 @@ class AudioManager {
   }
 
   Future<void> pauseMusic() async {
-    await _musicPlayer.pause();
+    try {
+      await _musicPlayer.pause();
+    } catch (_) {}
   }
 
   Future<void> resumeMusic() async {
     if (_isMusicEnabled && _currentMusicFile != null) {
-      await _musicPlayer.resume();
+      try {
+        await _musicPlayer.resume();
+      } catch (_) {}
     }
   }
 
   Future<void> stopMusic() async {
-    await _musicPlayer.stop();
+    try {
+      await _musicPlayer.stop();
+    } catch (_) {}
   }
 
   Future<void> playSfx(String fileName) async {
-    if (!_isSfxEnabled) return;
+    if (!_isSfxEnabled || _sfxPool.isEmpty) return;
 
     try {
       // Pick next player in pool (Round-robin)
       final player = _sfxPool[_poolIndex];
-      _poolIndex = (_poolIndex + 1) % _poolSize;
+      _poolIndex = (_poolIndex + 1) % _sfxPool.length;
 
       // Ensure we don't 'stack' too many async play calls on one player
       if (player.state == PlayerState.playing) {
@@ -108,7 +117,9 @@ class AudioManager {
     if (!enabled) {
       // Immediately stop all active SFX in the pool
       for (var player in _sfxPool) {
-        player.stop();
+        try {
+          player.stop();
+        } catch (_) {}
       }
     }
   }

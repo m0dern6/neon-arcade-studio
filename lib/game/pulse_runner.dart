@@ -2,55 +2,76 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
-import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import 'arcade_game_mixin.dart';
 import 'audio_manager.dart';
-import '../widgets/pause_overlay.dart';
 
 class PulseRunnerGame extends ConsumerStatefulWidget {
   final String? uid;
   const PulseRunnerGame({super.key, this.uid});
+
+  /// Picks a safe orb Y coordinate clear of any horizontally overlapping obstacles.
+  @visibleForTesting
+  static double safeOrbY({
+    required double candidateX,
+    required double candidateY,
+    required List<RunnerObstacle> obstacles,
+  }) {
+    double y = candidateY;
+    for (final obs in obstacles) {
+      final obsCenter = obs.x + obs.width / 2;
+      if ((candidateX - obsCenter).abs() < 60.0) {
+        y = min(y, obs.y - 44.0);
+      }
+    }
+    return y;
+  }
 
   @override
   ConsumerState<PulseRunnerGame> createState() => _PulseRunnerGameState();
 }
 
 class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-
+    with
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver,
+        ArcadeGameMixin<PulseRunnerGame> {
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
   double _screenHeight = 0;
 
-  // ── Game constants ────────────────────────────────────────────────────────
+  // ── Game constants (60fps-normalized units in seconds) ────────────────────
   static const double _playerX = 80;
   static const double _playerSize = 26;
-  static const double _gravity = 0.65;
-  static const double _jumpVelocity = -12.5;
+  static const double _gravity = 2340.0; // 0.65 * 3600 px/s^2
+  static const double _jumpVelocity = -750.0; // -12.5 * 60 px/s
+  static const double _baseSpeed = 360.0; // 6.0 * 60 px/s
+  static const double _maxSpeed = 960.0; // 16.0 * 60 px/s
   static const double _groundFraction = 0.72;
 
   // ── Game state ────────────────────────────────────────────────────────────
   double _playerY = 0;
   double _playerVelY = 0;
   int _jumpsRemaining = 2;
+  double _jumpBufferTimer = 0.0;
   double _rotation = 0;
   List<RunnerObstacle> _obstacles = [];
   List<RunnerOrb> _orbs = [];
-  double _speed = 6.0;
-  int _lastSpawnMs = 0;
-  int _lastOrbSpawnMs = 0;
-  int _bestScore = 0;
-
-  final ValueNotifier<int> _score = ValueNotifier(0);
-  final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
-  final ValueNotifier<bool> _isStarted = ValueNotifier(false);
-  final ValueNotifier<bool> _isPaused = ValueNotifier(false);
-  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
+  double _speed = _baseSpeed;
+  double _spawnTimer = 0.0;
+  double _nextSpawnInterval = 0.9;
+  double _orbTimer = 0.0;
+  double _scoreAccumulator = 0.0;
 
   final Random _random = Random();
 
   double get _groundY => _screenHeight * _groundFraction;
+
+  @override
+  String get gameId => 'pulse_runner';
+
+  @override
+  String? get playerUid => widget.uid;
 
   @override
   void didChangeDependencies() {
@@ -58,84 +79,92 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
     final size = MediaQuery.of(context).size;
     _screenWidth = size.width;
     _screenHeight = size.height;
-    _playerY = _groundY;
+    if (!isStartedNotifier.value) {
+      _playerY = _groundY;
+    } else if (_playerY > _groundY) {
+      _playerY = _groundY;
+    }
   }
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1000),
-    )..addListener(_update);
-    _loadBestScore();
-  }
-
-  Future<void> _loadBestScore() async {
-    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('pulse_runner');
+    initArcadeLoop();
   }
 
   void _startGame() {
-    _score.value = 0;
-    _isGameOver.value = false;
-    _isStarted.value = true;
-    _isNewBest.value = false;
     _playerY = _groundY;
     _playerVelY = 0;
     _jumpsRemaining = 2;
+    _jumpBufferTimer = 0.0;
     _rotation = 0;
     _obstacles = [];
     _orbs = [];
-    _speed = 6.0;
-    _lastSpawnMs = DateTime.now().millisecondsSinceEpoch;
-    _lastOrbSpawnMs = DateTime.now().millisecondsSinceEpoch;
-    AudioManager().playSfx('start.mp3');
+    _speed = _baseSpeed;
+    _spawnTimer = 0.0;
+    _nextSpawnInterval = 0.75;
+    _orbTimer = 0.0;
+    _scoreAccumulator = 0.0;
+    beginGameLoop();
+  }
+
+  void _executeJump() {
+    _playerVelY = _jumpVelocity;
+    _jumpsRemaining--;
+    _jumpBufferTimer = 0.0;
+    AudioManager().playSfx('jump.mp3');
     SettingsManager().triggerLightHaptic();
-    _controller.repeat();
   }
 
   void _jump() {
-    if (_isStarted.value && !_isGameOver.value && !_isPaused.value && _jumpsRemaining > 0) {
-      _playerVelY = _jumpVelocity;
-      _jumpsRemaining--;
-      AudioManager().playSfx('jump.mp3');
-      SettingsManager().triggerLightHaptic();
+    if (!isActivelyPlaying) return;
+    if (_jumpsRemaining > 0) {
+      _executeJump();
+    } else {
+      // Buffer slightly early pre-landing taps for responsive feel
+      _jumpBufferTimer = 0.11;
     }
   }
 
-  void _update() {
-    if (_isGameOver.value || !_isStarted.value || _isPaused.value) return;
+  @override
+  void onGameTick(double dt) {
+    if (dt <= 0 || _screenWidth <= 0 || _screenHeight <= 0) return;
 
-    // Apply physics
-    _playerVelY += _gravity;
-    _playerY += _playerVelY;
+    if (_jumpBufferTimer > 0) {
+      _jumpBufferTimer = max(0.0, _jumpBufferTimer - dt);
+    }
+
+    // Apply dt-normalized jump physics
+    _playerVelY += _gravity * dt;
+    _playerY += _playerVelY * dt;
 
     if (_playerY >= _groundY) {
       _playerY = _groundY;
       _playerVelY = 0;
       _jumpsRemaining = 2;
       _rotation = 0;
+      if (_jumpBufferTimer > 0) {
+        _executeJump();
+      }
     } else {
-      _rotation += 0.08;
+      // Rotates pi/2 per ~0.32s so single jump lands cleanly aligned
+      _rotation += 4.9 * dt;
     }
 
-    // Move obstacles
+    // Move obstacles & orbs
     for (final obs in _obstacles) {
-      obs.x -= _speed;
+      obs.x -= _speed * dt;
     }
     _obstacles.removeWhere((o) => o.x < -60);
 
-    // Move orbs
     for (final orb in _orbs) {
-      orb.x -= _speed;
+      orb.x -= _speed * dt;
     }
     _orbs.removeWhere((o) => o.x < -40 || o.isCollected);
 
-    final int nowMs = DateTime.now().millisecondsSinceEpoch;
-
-    // Spawn obstacles with guaranteed jumpable spacing
-    final double spawnInterval = (1400 / (_speed / 6.0)).clamp(750, 1800);
-    if (nowMs - _lastSpawnMs > spawnInterval) {
+    // Spawn obstacles with jumpable spacing
+    _spawnTimer += dt;
+    if (_spawnTimer >= _nextSpawnInterval) {
       final double h = 26 + _random.nextDouble() * 32;
       final double w = 18 + _random.nextDouble() * 14;
       _obstacles.add(RunnerObstacle(
@@ -144,19 +173,28 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
         width: w,
         height: h,
       ));
-      _lastSpawnMs = nowMs;
+      _spawnTimer = 0.0;
+      final double minSafeGapSec = 0.62;
+      final double baseSec =
+          (1.4 / (_speed / _baseSpeed)).clamp(minSafeGapSec, 1.8);
+      _nextSpawnInterval = baseSec * (0.88 + _random.nextDouble() * 0.28);
     }
 
-    // Spawn collectible orbs
-    if (nowMs - _lastOrbSpawnMs > 1800) {
-      _orbs.add(RunnerOrb(
-        x: _screenWidth + 60,
-        y: _groundY - 50 - _random.nextDouble() * 50,
-      ));
-      _lastOrbSpawnMs = nowMs;
+    // Spawn collectible orbs safely clear of obstacles
+    _orbTimer += dt;
+    if (_orbTimer >= 1.8) {
+      final double orbX = _screenWidth + 60;
+      final double rawY = _groundY - 50 - _random.nextDouble() * 55;
+      final double orbY = PulseRunnerGame.safeOrbY(
+        candidateX: orbX,
+        candidateY: rawY,
+        obstacles: _obstacles,
+      );
+      _orbs.add(RunnerOrb(x: orbX, y: orbY));
+      _orbTimer = 0.0;
     }
 
-    // Check orb collection
+    // Orb collection
     final playerRect = Rect.fromCenter(
       center: Offset(_playerX, _playerY - _playerSize / 2),
       width: _playerSize - 4,
@@ -165,83 +203,58 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
 
     for (final orb in _orbs) {
       if (!orb.isCollected) {
-        final orbRect = Rect.fromCircle(center: Offset(orb.x, orb.y), radius: 14);
+        final orbRect =
+            Rect.fromCircle(center: Offset(orb.x, orb.y), radius: 14);
         if (playerRect.overlaps(orbRect)) {
           orb.isCollected = true;
-          _score.value += 15;
-          if (_score.value > _bestScore && _bestScore > 0) {
-            _isNewBest.value = true;
-          }
+          addScore(15);
           AudioManager().playSfx('hit.mp3');
           SettingsManager().triggerLightHaptic();
         }
       }
     }
 
-    // Distance score accumulation
-    _score.value += 1;
-    if (_score.value > _bestScore && _bestScore > 0) {
-      _isNewBest.value = true;
+    // Refresh-rate-independent survival distance score (60 pts/sec)
+    _scoreAccumulator += 60.0 * dt;
+    final int distScore = _scoreAccumulator.floor();
+    if (distScore > 0) {
+      _scoreAccumulator -= distScore;
+      addScore(distScore);
     }
 
     // Speed progression
-    _speed = (6.0 + (_score.value / 350)).clamp(6.0, 16.0);
+    _speed =
+        (_baseSpeed + (scoreNotifier.value / 350.0) * 60.0).clamp(_baseSpeed, _maxSpeed);
 
-    // Collision detection
+    // Obstacle collision detection
     for (final obs in _obstacles) {
-      final obsRect = Rect.fromLTWH(obs.x + 4, obs.y + 4, obs.width - 8, obs.height - 4);
+      final obsRect =
+          Rect.fromLTWH(obs.x + 4, obs.y + 4, obs.width - 8, obs.height - 4);
       if (playerRect.overlaps(obsRect)) {
-        _gameOver();
+        triggerGameOver();
         return;
       }
     }
   }
 
-  void _gameOver() {
-    _isGameOver.value = true;
-    AudioManager().playSfx('gameover.mp3');
-    SettingsManager().triggerHeavyHaptic();
-    _controller.stop();
-    DatabaseService(uid: widget.uid).updateScore('pulse_runner', _score.value);
-    if (_score.value > _bestScore) {
-      _bestScore = _score.value;
-      _isNewBest.value = true;
-    }
-  }
-
   @override
   void dispose() {
-    _controller.dispose();
-    _score.dispose();
-    _isGameOver.dispose();
-    _isStarted.dispose();
-    _isPaused.dispose();
-    _isNewBest.dispose();
+    disposeArcadeLoop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
-    final isMusicEnabled = ref.watch(musicEnabledProvider);
-    final isSfxEnabled = ref.watch(sfxEnabledProvider);
-    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
-    return PopScope(
-      canPop: _isGameOver.value || !_isStarted.value,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) {
-          _isPaused.value = true;
-        }
-      },
+    return buildArcadePopScope(
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapDown: (_) {
-            if (!_isStarted.value || _isGameOver.value) {
-              _startGame();
+            if (!isStartedNotifier.value || isGameOverNotifier.value) {
+              if (canStartOrRetry) _startGame();
             } else {
               _jump();
             }
@@ -249,7 +262,11 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
           child: Stack(
             children: [
               AnimatedBuilder(
-                animation: _controller,
+                animation: Listenable.merge([
+                  arcadeController,
+                  isStartedNotifier,
+                  isGameOverNotifier,
+                ]),
                 builder: (context, _) {
                   return RepaintBoundary(
                     child: CustomPaint(
@@ -260,7 +277,7 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                         obstacles: _obstacles,
                         orbs: _orbs,
                         rotation: _rotation,
-                        isGameOver: _isGameOver.value,
+                        isGameOver: isGameOverNotifier.value,
                         graphicsQuality: graphicsQuality,
                       ),
                       size: Size.infinite,
@@ -276,7 +293,7 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                 right: 0,
                 child: Center(
                   child: ValueListenableBuilder<int>(
-                    valueListenable: _score,
+                    valueListenable: scoreNotifier,
                     builder: (context, score, _) => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -293,14 +310,16 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                           ),
                         ),
                         ValueListenableBuilder<bool>(
-                          valueListenable: _isNewBest,
+                          valueListenable: isNewBestNotifier,
                           builder: (context, isNew, _) {
                             if (!isNew) return const SizedBox.shrink();
                             return Container(
                               margin: const EdgeInsets.only(top: 4),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 2),
                               decoration: BoxDecoration(
-                                color: Colors.orangeAccent.withValues(alpha: 0.2),
+                                color:
+                                    Colors.orangeAccent.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(8),
                                 border: Border.all(color: Colors.orangeAccent),
                               ),
@@ -324,10 +343,10 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
 
               // ── Start / Game-over overlay ─────────────────────────────────
               ValueListenableBuilder<bool>(
-                valueListenable: _isStarted,
+                valueListenable: isStartedNotifier,
                 builder: (context, started, _) {
                   return ValueListenableBuilder<bool>(
-                    valueListenable: _isGameOver,
+                    valueListenable: isGameOverNotifier,
                     builder: (context, gameOver, _) {
                       if (started && !gameOver) return const SizedBox.shrink();
                       return Center(
@@ -363,7 +382,7 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
-                                  valueListenable: _score,
+                                  valueListenable: scoreNotifier,
                                   builder: (context, score, _) => Column(
                                     children: [
                                       Text(
@@ -374,9 +393,9 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
-                                      if (_bestScore > 0)
+                                      if (bestScore > 0)
                                         Text(
-                                          'Best: $_bestScore',
+                                          'Best: $bestScore',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 14,
@@ -397,11 +416,14 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                               ),
                               const SizedBox(height: 24),
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 10),
                                 decoration: BoxDecoration(
-                                  color: Colors.orangeAccent.withValues(alpha: 0.2),
+                                  color: Colors.orangeAccent
+                                      .withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(12),
-                                  border: Border.all(color: Colors.orangeAccent),
+                                  border:
+                                      Border.all(color: Colors.orangeAccent),
                                 ),
                                 child: Text(
                                   gameOver ? 'TAP TO RETRY' : 'TAP TO START',
@@ -422,60 +444,8 @@ class _PulseRunnerGameState extends ConsumerState<PulseRunnerGame>
                 },
               ),
 
-              // ── Top-Left Back Button ──────────────────────────────────────
-              Positioned(
-                top: 48,
-                left: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      _isPaused.value = true;
-                    } else {
-                      Navigator.pop(context);
-                    }
-                  },
-                ),
-              ),
-
-              // ── Top-Right Pause Button ────────────────────────────────────
-              Positioned(
-                top: 48,
-                right: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      SettingsManager().triggerLightHaptic();
-                      _isPaused.value = true;
-                    }
-                  },
-                ),
-              ),
-
-              // ── Pause overlay ─────────────────────────────────────────────
-              ValueListenableBuilder<bool>(
-                valueListenable: _isPaused,
-                builder: (context, paused, _) {
-                  if (!paused) return const SizedBox.shrink();
-                  return PauseOverlay(
-                    onResume: () => _isPaused.value = false,
-                    onHome: () => Navigator.pop(context),
-                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
-                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
-                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: isMusicEnabled,
-                    isSfxEnabled: isSfxEnabled,
-                    isHapticsEnabled: isHapticsEnabled,
-                    graphicsQuality: graphicsQuality,
-                  );
-                },
-              ),
+              ...buildTopControls(context),
+              buildPauseOverlayLayer(),
             ],
           ),
         ),
@@ -525,7 +495,6 @@ class RunnerPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Ground line
     final groundPaint = Paint()
       ..color = Colors.cyanAccent.withValues(alpha: 0.8)
       ..strokeWidth = 3;
@@ -534,9 +503,13 @@ class RunnerPainter extends CustomPainter {
           graphicsQuality == GraphicsQuality.high ? 8 : 4);
     }
     canvas.drawLine(Offset(0, groundY), Offset(size.width, groundY), groundPaint);
-    canvas.drawLine(Offset(0, groundY), Offset(size.width, groundY), Paint()..color = Colors.white..strokeWidth = 1.5);
+    canvas.drawLine(
+        Offset(0, groundY),
+        Offset(size.width, groundY),
+        Paint()
+          ..color = Colors.white
+          ..strokeWidth = 1.5);
 
-    // Orbs
     for (final orb in orbs) {
       if (orb.isCollected) continue;
       final orbPaint = Paint()..color = Colors.yellowAccent;
@@ -545,10 +518,10 @@ class RunnerPainter extends CustomPainter {
             graphicsQuality == GraphicsQuality.high ? 8 : 4);
       }
       canvas.drawCircle(Offset(orb.x, orb.y), 8, orbPaint);
-      canvas.drawCircle(Offset(orb.x, orb.y), 4, Paint()..color = Colors.white);
+      canvas.drawCircle(
+          Offset(orb.x, orb.y), 4, Paint()..color = Colors.white);
     }
 
-    // Obstacles
     for (final obs in obstacles) {
       final obsPaint = Paint()..color = Colors.redAccent;
       if (graphicsQuality != GraphicsQuality.low) {
@@ -560,10 +533,14 @@ class RunnerPainter extends CustomPainter {
         const Radius.circular(5),
       );
       canvas.drawRRect(rrect, obsPaint);
-      canvas.drawRRect(rrect, Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 1.5);
+      canvas.drawRRect(
+          rrect,
+          Paint()
+            ..color = Colors.white
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.5);
     }
 
-    // Player
     canvas.save();
     canvas.translate(_playerX, playerY - playerSize / 2);
     canvas.rotate(rotation);
@@ -576,11 +553,17 @@ class RunnerPainter extends CustomPainter {
     }
 
     final pRect = RRect.fromRectAndRadius(
-      Rect.fromCenter(center: Offset.zero, width: playerSize, height: playerSize),
+      Rect.fromCenter(
+          center: Offset.zero, width: playerSize, height: playerSize),
       const Radius.circular(6),
     );
     canvas.drawRRect(pRect, playerPaint);
-    canvas.drawRRect(pRect, Paint()..color = Colors.white..style = PaintingStyle.stroke..strokeWidth = 2);
+    canvas.drawRRect(
+        pRect,
+        Paint()
+          ..color = Colors.white
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2);
 
     canvas.restore();
   }

@@ -2,154 +2,173 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
-import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import 'arcade_game_mixin.dart';
 import 'audio_manager.dart';
-import '../widgets/pause_overlay.dart';
 
 class HyperTapGame extends ConsumerStatefulWidget {
   final String? uid;
   const HyperTapGame({super.key, this.uid});
+
+  @visibleForTesting
+  static int selectBestTargetIndex(Offset position, List<TapTarget> targets) {
+    int bestIndex = -1;
+    double bestDist = double.infinity;
+    double bestProgress = -1.0;
+
+    for (int i = 0; i < targets.length; i++) {
+      final t = targets[i];
+      final double hitRadius = max(t.baseRadius + 12, 44.0);
+      final double dist = (position - t.pos).distance;
+      if (dist <= hitRadius) {
+        if (dist < bestDist - 4.0 ||
+            ((dist - bestDist).abs() <= 4.0 && t.progress > bestProgress)) {
+          bestIndex = i;
+          bestDist = dist;
+          bestProgress = t.progress;
+        }
+      }
+    }
+    return bestIndex;
+  }
 
   @override
   ConsumerState<HyperTapGame> createState() => _HyperTapGameState();
 }
 
 class _HyperTapGameState extends ConsumerState<HyperTapGame>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-
-  // ── Cached screen size ────────────────────────────────────────────────────
+    with
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver,
+        ArcadeGameMixin<HyperTapGame> {
+  // ── Cached screen size & safe insets ──────────────────────────────────────
   double _screenWidth = 0;
   double _screenHeight = 0;
+  double _safeTop = 0;
+  double _safeBottom = 0;
 
   // ── Game constants ────────────────────────────────────────────────────────
-  static const int _maxLives = 3;
-  static const double _initialLifespan = 2200;
-  static const double _minLifespan = 850;
-  static const double _initialSpawnInterval = 1100;
-  static const double _minSpawnInterval = 420;
+  static const int maxLives = 3;
+  static const double _initialLifespanMs = 2200;
+  static const double _minLifespanMs = 850;
+  static const double _initialSpawnIntervalMs = 1100;
+  static const double _minSpawnIntervalMs = 420;
 
   // ── Game state ────────────────────────────────────────────────────────────
   List<TapTarget> _targets = [];
   List<TapRipple> _ripples = [];
-  int _lives = _maxLives;
-  double _spawnInterval = _initialSpawnInterval;
-  int _lastSpawnMs = 0;
-  int _combo = 0;
-  int _bestScore = 0;
+  int _lives = maxLives;
+  double _spawnIntervalMs = _initialSpawnIntervalMs;
+  double _spawnTimerMs = 0;
 
-  final ValueNotifier<int> _score = ValueNotifier(0);
-  final ValueNotifier<int> _livesNotifier = ValueNotifier(_maxLives);
-  final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
-  final ValueNotifier<bool> _isStarted = ValueNotifier(false);
-  final ValueNotifier<bool> _isPaused = ValueNotifier(false);
-  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
+  final ValueNotifier<int> _livesNotifier = ValueNotifier(maxLives);
+  final ValueNotifier<int> _comboNotifier = ValueNotifier(0);
 
   final Random _random = Random();
 
   @override
+  String get gameId => 'hyper_tap';
+
+  @override
+  String? get playerUid => widget.uid;
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final size = MediaQuery.of(context).size;
-    _screenWidth = size.width;
-    _screenHeight = size.height;
+    final mq = MediaQuery.of(context);
+    _screenWidth = mq.size.width;
+    _screenHeight = mq.size.height;
+    _safeTop = mq.padding.top;
+    _safeBottom = mq.padding.bottom;
   }
 
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1000),
-    )..addListener(_update);
-    _loadBestScore();
-  }
-
-  Future<void> _loadBestScore() async {
-    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('hyper_tap');
+    initArcadeLoop();
   }
 
   void _startGame() {
-    _score.value = 0;
-    _lives = _maxLives;
-    _livesNotifier.value = _maxLives;
-    _isGameOver.value = false;
-    _isStarted.value = true;
-    _isNewBest.value = false;
+    _lives = maxLives;
+    _livesNotifier.value = maxLives;
+    _comboNotifier.value = 0;
     _targets = [];
     _ripples = [];
-    _combo = 0;
-    _spawnInterval = _initialSpawnInterval;
-    _lastSpawnMs = DateTime.now().millisecondsSinceEpoch;
-    AudioManager().playSfx('start.mp3');
-    SettingsManager().triggerLightHaptic();
-    _controller.repeat();
+    _spawnIntervalMs = _initialSpawnIntervalMs;
+    _spawnTimerMs = _initialSpawnIntervalMs * 0.7; // Spawn first target quickly
+    beginGameLoop();
   }
 
-  void _update() {
-    if (_isGameOver.value || !_isStarted.value || _isPaused.value) return;
+  @override
+  void onGameTick(double dt) {
+    if (dt <= 0) return;
 
-    final int nowMs = DateTime.now().millisecondsSinceEpoch;
+    final double dtMs = dt * 1000.0;
 
     // Update ripples
     for (final r in _ripples) {
-      r.update();
+      r.update(dt);
     }
     _ripples.removeWhere((r) => r.isDead);
 
-    // Update progress and remove expired targets
-    bool lostLife = false;
+    // Update active target lifespans using accumulated active time (pause-safe)
+    int expiredCount = 0;
     _targets.removeWhere((t) {
-      t.progress = (nowMs - t.spawnMs) / t.lifespan;
-      if (t.progress >= 1.0) {
-        lostLife = true;
+      t.elapsedMs += dtMs;
+      t.progress = (t.elapsedMs / t.lifespan).clamp(0.0, 1.0);
+      if (t.elapsedMs >= t.lifespan) {
+        expiredCount++;
+        _ripples.add(TapRipple(pos: t.pos, color: Colors.redAccent));
         return true;
       }
       return false;
     });
 
-    if (lostLife) {
-      _lives--;
-      _combo = 0;
+    if (expiredCount > 0) {
+      _lives = (_lives - expiredCount).clamp(0, maxLives);
+      _comboNotifier.value = 0;
       _livesNotifier.value = _lives;
       SettingsManager().triggerMediumHaptic();
       if (_lives <= 0) {
-        _gameOver();
+        triggerGameOver();
         return;
       }
     }
 
     // Spawn new target without overlapping existing targets
-    if (nowMs - _lastSpawnMs > _spawnInterval) {
-      _spawnTarget(nowMs);
-      _lastSpawnMs = nowMs;
-      _spawnInterval = (_spawnInterval - 10).clamp(_minSpawnInterval, _initialSpawnInterval);
+    _spawnTimerMs += dtMs;
+    if (_spawnTimerMs >= _spawnIntervalMs) {
+      _spawnTarget();
+      _spawnTimerMs = 0;
+      _spawnIntervalMs = (_spawnIntervalMs - 10)
+          .clamp(_minSpawnIntervalMs, _initialSpawnIntervalMs);
     }
   }
 
-  void _spawnTarget(int nowMs) {
+  void _spawnTarget() {
     if (_screenWidth <= 0 || _screenHeight <= 0) return;
 
-    const double paddingX = 55;
-    const double topPadding = 120;
-    const double bottomPadding = 80;
+    const double paddingX = 56;
+    final double topPadding = max(175.0, _safeTop + 145.0);
+    final double bottomPadding = max(85.0, _safeBottom + 55.0);
+    final double usableWidth = max(20.0, _screenWidth - paddingX * 2);
+    final double usableHeight =
+        max(20.0, _screenHeight - topPadding - bottomPadding);
 
-    final double lifespan =
-        (_initialLifespan - _score.value * 5.0).clamp(_minLifespan, _initialLifespan);
+    final double lifespan = (_initialLifespanMs - scoreNotifier.value * 4.5)
+        .clamp(_minLifespanMs, _initialLifespanMs);
 
     Offset candidatePos = Offset.zero;
     bool foundValid = false;
 
-    for (int attempt = 0; attempt < 8; attempt++) {
-      final x = paddingX + _random.nextDouble() * (_screenWidth - paddingX * 2);
-      final y = topPadding + _random.nextDouble() * (_screenHeight - topPadding - bottomPadding);
+    for (int attempt = 0; attempt < 12; attempt++) {
+      final x = paddingX + _random.nextDouble() * usableWidth;
+      final y = topPadding + _random.nextDouble() * usableHeight;
       candidatePos = Offset(x, y);
 
-      // Check distance from existing targets
       bool tooClose = false;
       for (final t in _targets) {
-        if ((t.pos - candidatePos).distance < 75) {
+        if ((t.pos - candidatePos).distance < 96) {
           tooClose = true;
           break;
         }
@@ -162,7 +181,7 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
     }
 
     if (!foundValid && _targets.isNotEmpty) {
-      return; // Skip spawn if screen is overcrowded
+      return;
     }
 
     const colors = [
@@ -175,7 +194,6 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
 
     _targets.add(TapTarget(
       pos: candidatePos,
-      spawnMs: nowMs,
       lifespan: lifespan,
       baseRadius: 30 + _random.nextDouble() * 10,
       color: colors[_random.nextInt(colors.length)],
@@ -183,85 +201,48 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
   }
 
   void _handleTap(Offset position) {
-    if (!_isStarted.value || _isGameOver.value || _isPaused.value) return;
+    if (!isActivelyPlaying) return;
 
-    bool hit = false;
-    for (int i = _targets.length - 1; i >= 0; i--) {
-      final t = _targets[i];
-      // Generous comfortable touch slop radius (at least 42px)
-      final double hitRadius = max(t.baseRadius + 12, 42.0);
+    final int bestIndex =
+        HyperTapGame.selectBestTargetIndex(position, _targets);
 
-      if ((position - t.pos).distance <= hitRadius) {
-        _targets.removeAt(i);
-        _combo++;
-        final multiplier = 1 + (_combo ~/ 5);
-        final scoreGained = ((15 * (1.0 - t.progress * 0.5)) * multiplier).round();
-        _score.value += scoreGained;
+    if (bestIndex >= 0) {
+      final t = _targets.removeAt(bestIndex);
+      final nextCombo = _comboNotifier.value + 1;
+      _comboNotifier.value = nextCombo;
+      final multiplier = 1 + (nextCombo ~/ 5);
+      final scoreGained =
+          ((15 * (1.0 - t.progress * 0.5)) * multiplier).round();
+      addScore(scoreGained);
 
-        _ripples.add(TapRipple(pos: t.pos, color: t.color));
-
-        SettingsManager().triggerLightHaptic();
-        AudioManager().playSfx('hit.mp3');
-
-        if (_score.value > _bestScore && _bestScore > 0) {
-          _isNewBest.value = true;
-        }
-        hit = true;
-        break;
-      }
-    }
-
-    if (!hit) {
-      _combo = 0;
-    }
-  }
-
-  void _gameOver() {
-    _isGameOver.value = true;
-    AudioManager().playSfx('gameover.mp3');
-    SettingsManager().triggerHeavyHaptic();
-    _controller.stop();
-    DatabaseService(uid: widget.uid).updateScore('hyper_tap', _score.value);
-    if (_score.value > _bestScore) {
-      _bestScore = _score.value;
-      _isNewBest.value = true;
+      _ripples.add(TapRipple(pos: t.pos, color: t.color));
+      SettingsManager().triggerLightHaptic();
+      AudioManager().playSfx('hit.mp3');
+    } else {
+      _comboNotifier.value = 0;
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
-    _score.dispose();
     _livesNotifier.dispose();
-    _isGameOver.dispose();
-    _isStarted.dispose();
-    _isPaused.dispose();
-    _isNewBest.dispose();
+    _comboNotifier.dispose();
+    disposeArcadeLoop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
-    final isMusicEnabled = ref.watch(musicEnabledProvider);
-    final isSfxEnabled = ref.watch(sfxEnabledProvider);
-    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
-    return PopScope(
-      canPop: _isGameOver.value || !_isStarted.value,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) {
-          _isPaused.value = true;
-        }
-      },
+    return buildArcadePopScope(
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapDown: (details) {
-            if (!_isStarted.value || _isGameOver.value) {
-              _startGame();
+            if (!isStartedNotifier.value || isGameOverNotifier.value) {
+              if (canStartOrRetry) _startGame();
             } else {
               _handleTap(details.localPosition);
             }
@@ -269,7 +250,11 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
           child: Stack(
             children: [
               AnimatedBuilder(
-                animation: _controller,
+                animation: Listenable.merge([
+                  arcadeController,
+                  isStartedNotifier,
+                  isGameOverNotifier,
+                ]),
                 builder: (context, _) {
                   return RepaintBoundary(
                     child: CustomPaint(
@@ -284,15 +269,15 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                 },
               ),
 
-              // ── Top Header (Score + Lives) ────────────────────────────────
+              // ── Top Header (Score + Lives + Combo) ────────────────────────
               Positioned(
-                top: 48,
+                top: 46,
                 left: 0,
                 right: 0,
                 child: Column(
                   children: [
                     ValueListenableBuilder<int>(
-                      valueListenable: _score,
+                      valueListenable: scoreNotifier,
                       builder: (context, score, _) => Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -309,12 +294,13 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                             ),
                           ),
                           ValueListenableBuilder<bool>(
-                            valueListenable: _isNewBest,
+                            valueListenable: isNewBestNotifier,
                             builder: (context, isNew, _) {
                               if (!isNew) return const SizedBox.shrink();
                               return Container(
                                 margin: const EdgeInsets.only(top: 4),
-                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 10, vertical: 2),
                                 decoration: BoxDecoration(
                                   color: Colors.amberAccent.withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(8),
@@ -341,17 +327,47 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                       builder: (context, lives, _) => Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: List.generate(
-                          _maxLives,
+                          maxLives,
                           (i) => Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: Icon(
-                              i < lives ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                              color: i < lives ? Colors.redAccent : Colors.white24,
+                              i < lives
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              color: i < lives
+                                  ? Colors.redAccent
+                                  : Colors.white24,
                               size: 24,
                             ),
                           ),
                         ),
                       ),
+                    ),
+                    ValueListenableBuilder<int>(
+                      valueListenable: _comboNotifier,
+                      builder: (context, combo, _) {
+                        if (combo < 2) return const SizedBox.shrink();
+                        final mult = 1 + (combo ~/ 5);
+                        return Container(
+                          margin: const EdgeInsets.only(top: 6),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.amberAccent.withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: Colors.amberAccent),
+                          ),
+                          child: Text(
+                            'STREAK $combo · X$mult',
+                            style: const TextStyle(
+                              color: Colors.amberAccent,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),
@@ -359,10 +375,10 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
 
               // ── Start / Game-over overlay ─────────────────────────────────
               ValueListenableBuilder<bool>(
-                valueListenable: _isStarted,
+                valueListenable: isStartedNotifier,
                 builder: (context, started, _) {
                   return ValueListenableBuilder<bool>(
-                    valueListenable: _isGameOver,
+                    valueListenable: isGameOverNotifier,
                     builder: (context, gameOver, _) {
                       if (started && !gameOver) return const SizedBox.shrink();
                       return Center(
@@ -398,7 +414,7 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
-                                  valueListenable: _score,
+                                  valueListenable: scoreNotifier,
                                   builder: (context, score, _) => Column(
                                     children: [
                                       Text(
@@ -409,9 +425,9 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
-                                      if (_bestScore > 0)
+                                      if (bestScore > 0)
                                         Text(
-                                          'Best: $_bestScore',
+                                          'Best: $bestScore',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 14,
@@ -432,7 +448,8 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                               ),
                               const SizedBox(height: 24),
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 10),
                                 decoration: BoxDecoration(
                                   color: Colors.amberAccent.withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(12),
@@ -457,60 +474,8 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
                 },
               ),
 
-              // ── Top-Left Back Button ──────────────────────────────────────
-              Positioned(
-                top: 48,
-                left: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      _isPaused.value = true;
-                    } else {
-                      Navigator.pop(context);
-                    }
-                  },
-                ),
-              ),
-
-              // ── Top-Right Pause Button ────────────────────────────────────
-              Positioned(
-                top: 48,
-                right: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      SettingsManager().triggerLightHaptic();
-                      _isPaused.value = true;
-                    }
-                  },
-                ),
-              ),
-
-              // ── Pause overlay ─────────────────────────────────────────────
-              ValueListenableBuilder<bool>(
-                valueListenable: _isPaused,
-                builder: (context, paused, _) {
-                  if (!paused) return const SizedBox.shrink();
-                  return PauseOverlay(
-                    onResume: () => _isPaused.value = false,
-                    onHome: () => Navigator.pop(context),
-                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
-                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
-                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: isMusicEnabled,
-                    isSfxEnabled: isSfxEnabled,
-                    isHapticsEnabled: isHapticsEnabled,
-                    graphicsQuality: graphicsQuality,
-                  );
-                },
-              ),
+              ...buildTopControls(context),
+              buildPauseOverlayLayer(),
             ],
           ),
         ),
@@ -521,15 +486,14 @@ class _HyperTapGameState extends ConsumerState<HyperTapGame>
 
 class TapTarget {
   final Offset pos;
-  final int spawnMs;
   final double lifespan;
   final double baseRadius;
   final Color color;
+  double elapsedMs = 0.0;
   double progress = 0.0;
 
   TapTarget({
     required this.pos,
-    required this.spawnMs,
     required this.lifespan,
     required this.baseRadius,
     required this.color,
@@ -544,9 +508,9 @@ class TapRipple {
 
   TapRipple({required this.pos, required this.color});
 
-  void update() {
-    radius += 3.5;
-    opacity = (opacity - 0.06).clamp(0.0, 1.0);
+  void update(double dt) {
+    radius += 210.0 * dt;
+    opacity = (opacity - 3.6 * dt).clamp(0.0, 1.0);
   }
 
   bool get isDead => opacity <= 0.0;
@@ -565,7 +529,6 @@ class TapPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Draw tap ripples
     for (final r in ripples) {
       final ripplePaint = Paint()
         ..color = r.color.withValues(alpha: r.opacity)
@@ -574,43 +537,47 @@ class TapPainter extends CustomPainter {
       canvas.drawCircle(r.pos, r.radius, ripplePaint);
     }
 
-    // Draw active targets
     for (final t in targets) {
       final double countdownRadius = t.baseRadius + (35.0 * (1.0 - t.progress));
 
-      // Glow
       if (graphicsQuality != GraphicsQuality.low) {
         canvas.drawCircle(
           t.pos,
           t.baseRadius + 6,
           Paint()
             ..color = t.color.withValues(alpha: 0.35)
-            ..maskFilter = MaskFilter.blur(BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 12 : 6),
+            ..maskFilter = MaskFilter.blur(
+                BlurStyle.normal, graphicsQuality == GraphicsQuality.high ? 12 : 6),
         );
       }
 
-      // Base target disk
-      final targetPaint = Paint()
-        ..color = t.color.withValues(alpha: 0.25)
-        ..style = PaintingStyle.fill;
-      canvas.drawCircle(t.pos, t.baseRadius, targetPaint);
+      canvas.drawCircle(
+        t.pos,
+        t.baseRadius,
+        Paint()
+          ..color = t.color.withValues(alpha: 0.25)
+          ..style = PaintingStyle.fill,
+      );
 
-      // Target border
-      final borderPaint = Paint()
-        ..color = t.color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 3;
-      canvas.drawCircle(t.pos, t.baseRadius, borderPaint);
+      canvas.drawCircle(
+        t.pos,
+        t.baseRadius,
+        Paint()
+          ..color = t.color
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3,
+      );
 
-      // Core center dot
       canvas.drawCircle(t.pos, 8, Paint()..color = Colors.white);
 
-      // Contracting countdown ring
-      final ringPaint = Paint()
-        ..color = Colors.white.withValues(alpha: 0.9)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2;
-      canvas.drawCircle(t.pos, countdownRadius, ringPaint);
+      canvas.drawCircle(
+        t.pos,
+        countdownRadius,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.9)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
     }
   }
 

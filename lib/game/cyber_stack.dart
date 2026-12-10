@@ -2,42 +2,106 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
-import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import 'arcade_game_mixin.dart';
 import 'audio_manager.dart';
-import '../widgets/pause_overlay.dart';
 
 class CyberStackGame extends ConsumerStatefulWidget {
   final String? uid;
   const CyberStackGame({super.key, this.uid});
+
+  static const double initialBlockWidth = 200.0;
+  static const double perfectTolerance = 4.5;
+  static const double minSurvivableWidth = 3.0;
+
+  /// Pure overlap calculation so placement physics can be unit-tested cleanly.
+  @visibleForTesting
+  static StackDropResult evaluateDrop({
+    required double lastX,
+    required double currentX,
+    required double width,
+    double perfectTol = perfectTolerance,
+    double minWidth = minSurvivableWidth,
+  }) {
+    final double diff = (currentX - lastX).abs();
+    if (diff <= perfectTol) {
+      return StackDropResult(
+        landed: true,
+        isPerfect: true,
+        placedX: lastX,
+        placedWidth: width,
+        cutX: 0,
+        cutWidth: 0,
+      );
+    }
+
+    final double overlapLeft = max(lastX - width / 2, currentX - width / 2);
+    final double overlapRight = min(lastX + width / 2, currentX + width / 2);
+    final double overlapWidth = overlapRight - overlapLeft;
+
+    if (overlapWidth < minWidth) {
+      return StackDropResult(
+        landed: false,
+        isPerfect: false,
+        placedX: currentX,
+        placedWidth: 0,
+        cutX: currentX,
+        cutWidth: width,
+      );
+    }
+
+    final double placedX = (overlapLeft + overlapRight) / 2;
+    final bool overhangsRight = currentX > lastX;
+    final double cutWidth = width - overlapWidth;
+    final double cutX = overhangsRight
+        ? overlapRight + cutWidth / 2
+        : overlapLeft - cutWidth / 2;
+
+    return StackDropResult(
+      landed: true,
+      isPerfect: false,
+      placedX: placedX,
+      placedWidth: overlapWidth,
+      cutX: cutX,
+      cutWidth: cutWidth,
+    );
+  }
 
   @override
   ConsumerState<CyberStackGame> createState() => _CyberStackGameState();
 }
 
 class _CyberStackGameState extends ConsumerState<CyberStackGame>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
+    with
+        SingleTickerProviderStateMixin,
+        WidgetsBindingObserver,
+        ArcadeGameMixin<CyberStackGame> {
+  // ── Game constants ────────────────────────────────────────────────────────
+  static const double initialBlockWidth = CyberStackGame.initialBlockWidth;
+  static const double _baseSpeed = 190.0; // px/sec
+  static const double _maxSpeed = 460.0; // px/sec
 
   // ── Game state ────────────────────────────────────────────────────────────
   List<StackBlock> stack = [];
+  List<FallingPiece> fallingPieces = [];
   double currentBlockX = 0;
   double blockDirection = 1.0;
-  double blockWidth = 200.0;
+  double blockWidth = initialBlockWidth;
   double lastBlockX = 0;
-  double speed = 3.0;
-  int _bestScore = 0;
+  double speed = _baseSpeed;
+  double _cameraLevel = 0.0;
+  int _perfectStreak = 0;
+  double _perfectBannerTimer = 0.0;
+  int _nextSpawnDir = 1;
 
   // ── Cached screen size ────────────────────────────────────────────────────
   double _screenWidth = 0;
 
-  final ValueNotifier<int> _score = ValueNotifier(0);
-  final ValueNotifier<bool> _isGameOver = ValueNotifier(false);
-  final ValueNotifier<bool> _isStarted = ValueNotifier(false);
-  final ValueNotifier<bool> _isPaused = ValueNotifier(false);
-  final ValueNotifier<bool> _isNewBest = ValueNotifier(false);
+  @override
+  String get gameId => 'cyber_stack';
 
-  final Random random = Random();
+  @override
+  String? get playerUid => widget.uid;
 
   @override
   void didChangeDependencies() {
@@ -48,138 +112,198 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1000),
-    )..addListener(_update);
+    initArcadeLoop();
     _resetGame();
-    _loadBestScore();
   }
 
-  Future<void> _loadBestScore() async {
-    _bestScore = await DatabaseService(uid: widget.uid).getBestScore('cyber_stack');
+  Color _colorForLevel(int level) {
+    final hue = (275.0 + level * 14.0) % 360.0;
+    return HSLColor.fromAHSL(1.0, hue, 0.85, 0.62).toColor();
+  }
+
+  (double left, double right) _computeTravelBounds() {
+    final double halfScreen = _screenWidth > 0 ? _screenWidth / 2 : 180.0;
+    final double clearance = blockWidth + 24.0;
+    final double maxVisibleOffset = halfScreen + blockWidth * 0.25;
+    final double left =
+        max(-maxVisibleOffset, min(lastBlockX - clearance, -halfScreen * 0.6));
+    final double right =
+        min(maxVisibleOffset, max(lastBlockX + clearance, halfScreen * 0.6));
+    return (left, right);
+  }
+
+  void _spawnNextMovingBlock() {
+    final (left, right) = _computeTravelBounds();
+    blockDirection = _nextSpawnDir.toDouble();
+    currentBlockX = _nextSpawnDir > 0 ? left : right;
+    _nextSpawnDir *= -1;
   }
 
   void _resetGame() {
-    _score.value = 0;
-    _isGameOver.value = false;
-    _isStarted.value = false;
-    _isNewBest.value = false;
-    blockWidth = 200.0;
-    currentBlockX = 0;
+    blockWidth = initialBlockWidth;
     lastBlockX = 0;
-    speed = 3.0;
-    stack = [StackBlock(y: 0, x: 0, width: 200, color: Colors.purpleAccent)];
+    speed = _baseSpeed;
+    _cameraLevel = 0.0;
+    _perfectStreak = 0;
+    _perfectBannerTimer = 0.0;
+    _nextSpawnDir = 1;
+    fallingPieces = [];
+    stack = [
+      StackBlock(
+        level: 0,
+        x: 0,
+        width: initialBlockWidth,
+        color: _colorForLevel(0),
+      ),
+    ];
+    _spawnNextMovingBlock();
   }
 
   void _startGame() {
-    _isStarted.value = true;
-    SettingsManager().triggerLightHaptic();
-    AudioManager().playSfx('start.mp3');
-    _controller.repeat();
+    _resetGame();
+    beginGameLoop();
   }
 
-  void _update() {
-    if (_isGameOver.value || !_isStarted.value || _isPaused.value) return;
+  @override
+  void onGameTick(double dt) {
+    if (dt <= 0) return;
 
-    currentBlockX += speed * blockDirection;
+    final (leftLimit, rightLimit) = _computeTravelBounds();
+    currentBlockX += speed * blockDirection * dt;
 
-    final double limit = (_screenWidth - blockWidth) / 2 + 50;
-    if (currentBlockX.abs() > limit) blockDirection *= -1;
+    if (currentBlockX >= rightLimit) {
+      currentBlockX = rightLimit;
+      blockDirection = -1.0;
+    } else if (currentBlockX <= leftLimit) {
+      currentBlockX = leftLimit;
+      blockDirection = 1.0;
+    }
+
+    // Smooth camera follow
+    final double targetCamera = max(0.0, (stack.last.level - 4).toDouble());
+    _cameraLevel +=
+        (targetCamera - _cameraLevel) * (1.0 - exp(-8.0 * dt));
+
+    // Update trimmed offcut pieces
+    for (final piece in fallingPieces) {
+      piece.update(dt);
+    }
+    fallingPieces.removeWhere((p) => p.yOffset > 600);
+
+    if (_perfectBannerTimer > 0) {
+      _perfectBannerTimer = (_perfectBannerTimer - dt).clamp(0.0, 1.0);
+    }
   }
 
   void _onTap() {
-    if (_isPaused.value) return;
-    if (!_isStarted.value || _isGameOver.value) {
-      _resetGame();
-      _startGame();
+    if (isPausedNotifier.value) return;
+    if (!isStartedNotifier.value || isGameOverNotifier.value) {
+      if (canStartOrRetry) _startGame();
       return;
     }
 
-    final double diff = (currentBlockX - lastBlockX).abs();
-    if (diff >= blockWidth) {
-      _gameOver();
+    final result = CyberStackGame.evaluateDrop(
+      lastX: lastBlockX,
+      currentX: currentBlockX,
+      width: blockWidth,
+    );
+
+    final int nextLevel = stack.last.level + 1;
+    final Color blockColor = _colorForLevel(nextLevel);
+
+    if (!result.landed) {
+      fallingPieces.add(FallingPiece(
+        level: nextLevel.toDouble(),
+        x: currentBlockX,
+        width: blockWidth,
+        vx: blockDirection * 60.0,
+        color: Colors.redAccent,
+      ));
+      triggerGameOver();
       return;
     }
 
-    final double newWidth = blockWidth - diff;
-    lastBlockX = currentBlockX;
-    blockWidth = newWidth;
-    _score.value++;
-    speed += 0.2;
-
-    if (_score.value > _bestScore && _bestScore > 0) {
-      _isNewBest.value = true;
+    if (result.isPerfect) {
+      _perfectStreak++;
+      _perfectBannerTimer = 0.85;
+      // Reward 5 consecutive perfects with slight width recovery clamped within base
+      if (_perfectStreak >= 5 && blockWidth < initialBlockWidth) {
+        blockWidth = min(initialBlockWidth, blockWidth + 12.0);
+        final double maxShift = (initialBlockWidth - blockWidth) / 2;
+        lastBlockX = result.placedX.clamp(-maxShift, maxShift);
+      } else {
+        lastBlockX = result.placedX;
+      }
+    } else {
+      _perfectStreak = 0;
+      lastBlockX = result.placedX;
+      blockWidth = result.placedWidth;
+      fallingPieces.add(FallingPiece(
+        level: nextLevel.toDouble(),
+        x: result.cutX,
+        width: result.cutWidth,
+        vx: currentBlockX > result.placedX ? 70.0 : -70.0,
+        color: blockColor,
+      ));
     }
 
     stack.add(StackBlock(
-      y: stack.length.toDouble(),
-      x: currentBlockX,
+      level: nextLevel,
+      x: lastBlockX,
       width: blockWidth,
-      color: Colors.purpleAccent,
+      color: blockColor,
     ));
 
-    if (stack.length > 8) stack.removeAt(0);
+    if (stack.length > 16) stack.removeAt(0);
+
+    addScore(1);
+    speed = (_baseSpeed + scoreNotifier.value * 8.0).clamp(_baseSpeed, _maxSpeed);
+    _spawnNextMovingBlock();
 
     AudioManager().playSfx('hit.mp3');
     SettingsManager().triggerLightHaptic();
   }
 
-  void _gameOver() {
-    _isGameOver.value = true;
-    AudioManager().playSfx('gameover.mp3');
-    SettingsManager().triggerHeavyHaptic();
-    _controller.stop();
-    DatabaseService(uid: widget.uid).updateScore('cyber_stack', _score.value);
-    if (_score.value > _bestScore) {
-      _bestScore = _score.value;
-      _isNewBest.value = true;
-    }
-  }
-
   @override
   void dispose() {
-    _controller.dispose();
-    _score.dispose();
-    _isGameOver.dispose();
-    _isStarted.dispose();
-    _isPaused.dispose();
-    _isNewBest.dispose();
+    disposeArcadeLoop();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final graphicsQuality = ref.watch(graphicsQualityProvider);
-    final isMusicEnabled = ref.watch(musicEnabledProvider);
-    final isSfxEnabled = ref.watch(sfxEnabledProvider);
-    final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
-    return PopScope(
-      canPop: _isGameOver.value || !_isStarted.value,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_isStarted.value && !_isGameOver.value) {
-          _isPaused.value = true;
-        }
-      },
+    return buildArcadePopScope(
       child: Scaffold(
         backgroundColor: const Color(0xFF0D0D2B),
         body: GestureDetector(
+          behavior: HitTestBehavior.opaque,
           onTapDown: (_) => _onTap(),
           child: Stack(
             children: [
               // ── Game Canvas ───────────────────────────────────────────────
               AnimatedBuilder(
-                animation: _controller,
+                animation: Listenable.merge([
+                  arcadeController,
+                  isStartedNotifier,
+                  isGameOverNotifier,
+                ]),
                 builder: (context, _) {
                   return RepaintBoundary(
                     child: CustomPaint(
                       painter: StackPainter(
                         stack: stack,
+                        fallingPieces: fallingPieces,
                         currentX: currentBlockX,
                         currentWidth: blockWidth,
-                        isStarted: _isStarted.value,
+                        movingLevel: stack.last.level + 1,
+                        movingColor: _colorForLevel(stack.last.level + 1),
+                        cameraLevel: _cameraLevel,
+                        isStarted: isStartedNotifier.value,
+                        isGameOver: isGameOverNotifier.value,
+                        perfectFlash: _perfectBannerTimer,
+                        perfectStreak: _perfectStreak,
                         graphicsQuality: graphicsQuality,
                       ),
                       size: Size.infinite,
@@ -190,12 +314,12 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
 
               // ── Score ─────────────────────────────────────────────────────
               Positioned(
-                top: 60,
+                top: 52,
                 left: 0,
                 right: 0,
                 child: Center(
                   child: ValueListenableBuilder<int>(
-                    valueListenable: _score,
+                    valueListenable: scoreNotifier,
                     builder: (context, score, _) => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -212,12 +336,13 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                           ),
                         ),
                         ValueListenableBuilder<bool>(
-                          valueListenable: _isNewBest,
+                          valueListenable: isNewBestNotifier,
                           builder: (context, isNew, _) {
                             if (!isNew) return const SizedBox.shrink();
                             return Container(
                               margin: const EdgeInsets.only(top: 4),
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 2),
                               decoration: BoxDecoration(
                                 color: Colors.purpleAccent.withValues(alpha: 0.2),
                                 borderRadius: BorderRadius.circular(8),
@@ -243,10 +368,10 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
 
               // ── Start / Game-over overlay ─────────────────────────────────
               ValueListenableBuilder<bool>(
-                valueListenable: _isStarted,
+                valueListenable: isStartedNotifier,
                 builder: (context, started, _) {
                   return ValueListenableBuilder<bool>(
-                    valueListenable: _isGameOver,
+                    valueListenable: isGameOverNotifier,
                     builder: (context, gameOver, _) {
                       if (started && !gameOver) return const SizedBox.shrink();
                       return Center(
@@ -282,7 +407,7 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                               const SizedBox(height: 10),
                               if (gameOver)
                                 ValueListenableBuilder<int>(
-                                  valueListenable: _score,
+                                  valueListenable: scoreNotifier,
                                   builder: (context, score, _) => Column(
                                     children: [
                                       Text(
@@ -293,9 +418,9 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                                           fontWeight: FontWeight.bold,
                                         ),
                                       ),
-                                      if (_bestScore > 0)
+                                      if (bestScore > 0)
                                         Text(
-                                          'Best: $_bestScore',
+                                          'Best: $bestScore',
                                           style: const TextStyle(
                                             color: Colors.white70,
                                             fontSize: 14,
@@ -306,7 +431,7 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                                 ),
                               const SizedBox(height: 20),
                               const Text(
-                                'Tap to stack the moving blocks.\nPrecision is everything!',
+                                'Tap to drop moving blocks cleanly onto the stack.\n5 perfect drops in a row expand your block!',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   color: Colors.white70,
@@ -316,7 +441,8 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                               ),
                               const SizedBox(height: 24),
                               Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 20, vertical: 10),
                                 decoration: BoxDecoration(
                                   color: Colors.purpleAccent.withValues(alpha: 0.2),
                                   borderRadius: BorderRadius.circular(12),
@@ -341,60 +467,8 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
                 },
               ),
 
-              // ── Back Button ───────────────────────────────────────────────
-              Positioned(
-                top: 48,
-                left: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      _isPaused.value = true;
-                    } else {
-                      Navigator.pop(context);
-                    }
-                  },
-                ),
-              ),
-
-              // ── Top-Right Pause Button ────────────────────────────────────
-              Positioned(
-                top: 48,
-                right: 16,
-                child: IconButton(
-                  icon: const Icon(Icons.pause_rounded, color: Colors.white, size: 28),
-                  style: IconButton.styleFrom(
-                    backgroundColor: Colors.white.withValues(alpha: 0.1),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  onPressed: () {
-                    if (_isStarted.value && !_isGameOver.value) {
-                      SettingsManager().triggerLightHaptic();
-                      _isPaused.value = true;
-                    }
-                  },
-                ),
-              ),
-
-              // ── Pause overlay ─────────────────────────────────────────────
-              ValueListenableBuilder<bool>(
-                valueListenable: _isPaused,
-                builder: (context, paused, _) {
-                  if (!paused) return const SizedBox.shrink();
-                  return PauseOverlay(
-                    onResume: () => _isPaused.value = false,
-                    onHome: () => Navigator.pop(context),
-                    onToggleMusic: () => ref.read(musicEnabledProvider.notifier).toggle(),
-                    onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-                    onToggleHaptics: () => ref.read(hapticsEnabledProvider.notifier).toggle(),
-                    onToggleGraphics: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    isMusicEnabled: isMusicEnabled,
-                    isSfxEnabled: isSfxEnabled,
-                    isHapticsEnabled: isHapticsEnabled,
-                    graphicsQuality: graphicsQuality,
-                  );
-                },
-              ),
+              ...buildTopControls(context),
+              buildPauseOverlayLayer(),
             ],
           ),
         ),
@@ -403,22 +477,74 @@ class _CyberStackGameState extends ConsumerState<CyberStackGame>
   }
 }
 
+class StackDropResult {
+  final bool landed;
+  final bool isPerfect;
+  final double placedX;
+  final double placedWidth;
+  final double cutX;
+  final double cutWidth;
+
+  const StackDropResult({
+    required this.landed,
+    required this.isPerfect,
+    required this.placedX,
+    required this.placedWidth,
+    required this.cutX,
+    required this.cutWidth,
+  });
+}
+
 class StackBlock {
-  double y, x, width;
-  Color color;
+  final int level;
+  final double x;
+  final double width;
+  final Color color;
+
   StackBlock({
-    required this.y,
+    required this.level,
     required this.x,
     required this.width,
     required this.color,
   });
 }
 
+class FallingPiece {
+  final double level;
+  double x;
+  final double width;
+  double yOffset = 0;
+  double vy = 40;
+  final double vx;
+  final Color color;
+
+  FallingPiece({
+    required this.level,
+    required this.x,
+    required this.width,
+    required this.vx,
+    required this.color,
+  });
+
+  void update(double dt) {
+    x += vx * dt;
+    vy += 1200 * dt;
+    yOffset += vy * dt;
+  }
+}
+
 class StackPainter extends CustomPainter {
   final List<StackBlock> stack;
+  final List<FallingPiece> fallingPieces;
   final double currentX;
   final double currentWidth;
+  final int movingLevel;
+  final Color movingColor;
+  final double cameraLevel;
   final bool isStarted;
+  final bool isGameOver;
+  final double perfectFlash;
+  final int perfectStreak;
   final GraphicsQuality graphicsQuality;
 
   static final Paint _borderPaint = Paint()
@@ -428,9 +554,16 @@ class StackPainter extends CustomPainter {
 
   StackPainter({
     required this.stack,
+    required this.fallingPieces,
     required this.currentX,
     required this.currentWidth,
+    required this.movingLevel,
+    required this.movingColor,
+    required this.cameraLevel,
     required this.isStarted,
+    required this.isGameOver,
+    required this.perfectFlash,
+    required this.perfectStreak,
     required this.graphicsQuality,
   });
 
@@ -438,24 +571,62 @@ class StackPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final centerX = size.width / 2;
     final bottomY = size.height - 150;
-    const blockHeight = 40.0;
+    const blockHeight = 38.0;
 
-    for (int i = 0; i < stack.length; i++) {
-      final b = stack[i];
+    for (final b in stack) {
       final drawX = centerX + b.x - (b.width / 2);
-      final drawY = bottomY - (i * blockHeight);
+      final drawY = bottomY - ((b.level - cameraLevel) * blockHeight);
+      if (drawY > size.height + 60) continue;
       _drawNeonBlock(
-          canvas, Rect.fromLTWH(drawX, drawY, b.width, blockHeight), b.color, 1.0);
+        canvas,
+        Rect.fromLTWH(drawX, drawY, b.width, blockHeight),
+        b.color,
+        1.0,
+      );
     }
 
-    if (isStarted) {
-      final movingX = centerX + currentX - (currentWidth / 2);
-      final movingY = bottomY - (stack.length * blockHeight);
+    for (final p in fallingPieces) {
+      final drawX = centerX + p.x - (p.width / 2);
+      final drawY =
+          bottomY - ((p.level - cameraLevel) * blockHeight) + p.yOffset;
       _drawNeonBlock(
-          canvas,
-          Rect.fromLTWH(movingX, movingY, currentWidth, blockHeight),
-          Colors.purpleAccent,
-          0.8);
+        canvas,
+        Rect.fromLTWH(drawX, drawY, p.width, blockHeight),
+        p.color,
+        0.75,
+      );
+    }
+
+    if (isStarted && !isGameOver) {
+      final movingX = centerX + currentX - (currentWidth / 2);
+      final movingY = bottomY - ((movingLevel - cameraLevel) * blockHeight);
+      _drawNeonBlock(
+        canvas,
+        Rect.fromLTWH(movingX, movingY, currentWidth, blockHeight),
+        movingColor,
+        0.85,
+      );
+    }
+
+    if (perfectFlash > 0 && stack.isNotEmpty) {
+      final top = stack.last;
+      final drawY = bottomY - ((top.level - cameraLevel) * blockHeight);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: perfectStreak > 1 ? 'PERFECT x$perfectStreak!' : 'PERFECT!',
+          style: TextStyle(
+            color: Colors.cyanAccent.withValues(alpha: perfectFlash.clamp(0.0, 1.0)),
+            fontSize: 16,
+            fontWeight: FontWeight.w900,
+            letterSpacing: 2,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(
+        canvas,
+        Offset(centerX + top.x - tp.width / 2, drawY - 34 - (1 - perfectFlash) * 18),
+      );
     }
   }
 
@@ -472,7 +643,7 @@ class StackPainter extends CustomPainter {
         canvas.drawRRect(
           RRect.fromRectAndRadius(rect.inflate(2), const Radius.circular(6)),
           Paint()
-            ..color = color.withValues(alpha: 0.2)
+            ..color = color.withValues(alpha: 0.2 * opacity)
             ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 20),
         );
       }
@@ -487,11 +658,5 @@ class StackPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant StackPainter old) {
-    return old.currentX != currentX ||
-        old.currentWidth != currentWidth ||
-        old.isStarted != isStarted ||
-        old.graphicsQuality != graphicsQuality ||
-        old.stack.length != stack.length;
-  }
+  bool shouldRepaint(covariant StackPainter old) => true;
 }
