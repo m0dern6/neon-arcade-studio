@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +22,8 @@ import '../providers/app_providers.dart';
 import '../services/auth_service.dart';
 import '../services/database_service.dart';
 import '../services/settings_manager.dart';
+import '../services/telemetry_service.dart';
+import 'admin_dashboard.dart';
 
 class StudioHomeScreen extends ConsumerStatefulWidget {
   const StudioHomeScreen({super.key});
@@ -42,88 +45,28 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
   List<GameMetadata> _getGames(String? uid) {
     if (_cachedGames != null && _cachedUid == uid) return _cachedGames!;
     _cachedUid = uid;
+    final widgets = <String, Widget>{
+      'neon_gravity': NeonGravityGame(uid: uid),
+      'orbital': OrbitalStrikeGame(uid: uid),
+      'pulse_dash': CyberSliceGame(uid: uid),
+      'cyber_stack': CyberStackGame(uid: uid),
+      'pixel_pong': PixelPongGame(uid: uid),
+      'neon_snake': NeonSnakeGame(uid: uid),
+      'pulse_runner': PulseRunnerGame(uid: uid),
+      'hyper_tap': HyperTapGame(uid: uid),
+      'neon_bounce': NeonBounceGame(uid: uid),
+    };
     _cachedGames = [
-      GameMetadata(
-        id: 'neon_gravity',
-        title: 'Neon Gravity',
-        description: 'Defy gravity in a high-speed neon runner.',
-        icon: Icons.unfold_more_rounded,
-        themeColor: Colors.cyanAccent,
-        category: 'Action',
-        gameWidget: NeonGravityGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'orbital',
-        title: 'Orbital Strike',
-        description: 'Defend the core from circular threats.',
-        icon: Icons.blur_circular_rounded,
-        themeColor: Colors.pinkAccent,
-        category: 'Action',
-        gameWidget: OrbitalStrikeGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'pulse_dash',
-        title: 'Cyber Slice',
-        description: 'Slice the neon cores and avoid data bombs.',
-        icon: Icons.content_cut_rounded,
-        themeColor: Colors.cyanAccent,
-        category: 'Reflex',
-        gameWidget: CyberSliceGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'cyber_stack',
-        title: 'Cyber Stack',
-        description: 'Stack the blocks with perfect precision.',
-        icon: Icons.layers_rounded,
-        themeColor: Colors.purpleAccent,
-        category: 'Reflex',
-        gameWidget: CyberStackGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'pixel_pong',
-        title: 'Pixel Pong',
-        description: 'Beat the AI paddle in neon-lit pong.',
-        icon: Icons.sports_tennis_rounded,
-        themeColor: Colors.yellowAccent,
-        category: 'Classic',
-        gameWidget: PixelPongGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'neon_snake',
-        title: 'Neon Snake',
-        description: 'Swipe to steer. Eat orbs, grow, survive.',
-        icon: Icons.linear_scale_rounded,
-        themeColor: Colors.limeAccent,
-        category: 'Classic',
-        gameWidget: NeonSnakeGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'pulse_runner',
-        title: 'Pulse Runner',
-        description: 'Tap to jump and outrun the neon storm.',
-        icon: Icons.directions_run_rounded,
-        themeColor: Colors.orangeAccent,
-        category: 'Action',
-        gameWidget: PulseRunnerGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'hyper_tap',
-        title: 'Hyper Tap',
-        description: 'Tap the shrinking circles before they vanish.',
-        icon: Icons.touch_app_rounded,
-        themeColor: Colors.amberAccent,
-        category: 'Reflex',
-        gameWidget: HyperTapGame(uid: uid),
-      ),
-      GameMetadata(
-        id: 'neon_bounce',
-        title: 'Neon Bounce',
-        description: 'Break every neon brick with your paddle.',
-        icon: Icons.sports_basketball_rounded,
-        themeColor: Colors.deepPurpleAccent,
-        category: 'Classic',
-        gameWidget: NeonBounceGame(uid: uid),
-      ),
+      for (final info in GameCatalog.entries)
+        GameMetadata(
+          id: info.id,
+          title: info.title,
+          description: info.description,
+          icon: info.icon,
+          themeColor: info.themeColor,
+          category: info.category,
+          gameWidget: widgets[info.id]!,
+        ),
     ];
     return _cachedGames!;
   }
@@ -131,10 +74,19 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
   @override
   void initState() {
     super.initState();
-    _authSubscription = FirebaseAuth.instance.authStateChanges().listen((user) {
-      _loadUserScores(user);
-    });
-    _autoSignIn();
+    if (Firebase.apps.isNotEmpty) {
+      _authSubscription =
+          FirebaseAuth.instance.authStateChanges().listen((user) {
+        _loadUserScores(user);
+        if (user != null) {
+          TelemetryService.instance.recordUserSignIn(
+            user,
+            isInteractiveSignIn: false,
+          );
+        }
+      });
+      _autoSignIn();
+    }
   }
 
   @override
@@ -241,13 +193,58 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
     return merged;
   }
 
-  void _quickPlay(List<GameMetadata> games) {
+  void _launchGame(
+    GameMetadata game, {
+    required bool isBanned,
+    required bool isMaintenance,
+    required bool isAdmin,
+  }) {
+    if (isBanned && !isAdmin) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Account restricted by studio admin.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
+    if (isMaintenance && !isAdmin) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Arcade is currently in maintenance mode. Please check back shortly.'),
+          backgroundColor: Colors.orangeAccent,
+        ),
+      );
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => game.gameWidget),
+    );
+  }
+
+  void _quickPlay(
+    List<GameMetadata> games, {
+    required bool isBanned,
+    required bool isMaintenance,
+    required bool isAdmin,
+  }) {
     if (games.isEmpty) return;
     SettingsManager().triggerMediumHaptic();
     final randomGame = games[Random().nextInt(games.length)];
+    _launchGame(
+      randomGame,
+      isBanned: isBanned,
+      isMaintenance: isMaintenance,
+      isAdmin: isAdmin,
+    );
+  }
+
+  void _openAdminDashboard() {
+    SettingsManager().triggerMediumHaptic();
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (context) => randomGame.gameWidget),
+      MaterialPageRoute(builder: (context) => const AdminDashboardScreen()),
     );
   }
 
@@ -618,39 +615,71 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final bool hasFirebase = Firebase.apps.isNotEmpty;
     return StreamBuilder<User?>(
-      stream: _authService.user,
+      stream: hasFirebase ? _authService.user : const Stream.empty(),
       builder: (context, authSnapshot) {
         final user = authSnapshot.data;
+        final bool isAdmin = AdminConfig.isAdminUser(user);
 
-        return StreamBuilder<Map<String, dynamic>>(
-          stream: DatabaseService(uid: user?.uid).userDataStream,
-          initialData: user == null ? Map<String, dynamic>.from(localBestScores) : null,
-          builder: (context, scoreSnapshot) {
-            final remoteBestScores = <String, int>{};
-            if (scoreSnapshot.hasData && scoreSnapshot.data != null) {
-              final data = scoreSnapshot.data!;
-              for (final entry in data.entries) {
-                if (entry.value is num) {
-                  remoteBestScores[entry.key] = (entry.value as num).toInt();
-                }
-              }
-            }
+        return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+          stream: hasFirebase
+              ? FirebaseFirestore.instance
+                  .collection('studio_config')
+                  .doc('global')
+                  .snapshots()
+              : const Stream.empty(),
+          builder: (context, configSnapshot) {
+            final studioConfig =
+                AdminStudioConfig.fromMap(configSnapshot.data?.data());
 
-            final bestScores = _mergeBestScores(
-              localBestScores,
-              remoteBestScores,
-            );
+            return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+              stream: hasFirebase && user != null
+                  ? FirebaseFirestore.instance
+                      .collection('users')
+                      .doc(user.uid)
+                      .snapshots()
+                  : const Stream.empty(),
+              builder: (context, userDocSnap) {
+                final bool isBanned =
+                    (userDocSnap.data?.data()?['isBanned'] as bool?) ?? false;
 
-            final String? currentUid = user?.uid;
-            final List<GameMetadata> allGames = _getGames(currentUid);
+                return StreamBuilder<Map<String, dynamic>>(
+                  stream: DatabaseService(uid: user?.uid).userDataStream,
+                  initialData: user == null
+                      ? Map<String, dynamic>.from(localBestScores)
+                      : null,
+                  builder: (context, scoreSnapshot) {
+                    final remoteBestScores = <String, int>{};
+                    if (scoreSnapshot.hasData && scoreSnapshot.data != null) {
+                      final data = scoreSnapshot.data!;
+                      for (final entry in data.entries) {
+                        if (entry.value is num) {
+                          remoteBestScores[entry.key] =
+                              (entry.value as num).toInt();
+                        }
+                      }
+                    }
 
-            final filteredGames = _selectedCategory == 'ALL'
-                ? allGames
-                : allGames.where((g) => g.category.toUpperCase() == _selectedCategory).toList();
+                    final bestScores = _mergeBestScores(
+                      localBestScores,
+                      remoteBestScores,
+                    );
 
-            final int totalScore = bestScores.values.fold(0, (a, b) => a + b);
-            final (rankTitle, rankProgress, nextTarget) = _calculateCyberRank(totalScore);
+                    final String? currentUid = user?.uid;
+                    final List<GameMetadata> allGames = _getGames(currentUid);
+
+                    final filteredGames = _selectedCategory == 'ALL'
+                        ? allGames
+                        : allGames
+                            .where((g) =>
+                                g.category.toUpperCase() == _selectedCategory)
+                            .toList();
+
+                    final int totalScore =
+                        bestScores.values.fold(0, (a, b) => a + b);
+                    final (rankTitle, rankProgress, nextTarget) =
+                        _calculateCyberRank(totalScore);
 
             return Scaffold(
               body: Container(
@@ -679,31 +708,43 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 crossAxisAlignment: CrossAxisAlignment.center,
                                 children: [
-                                  Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'NEON ARCADE',
-                                        style: TextStyle(
-                                          color: Colors.cyanAccent.withValues(alpha: 0.9),
-                                          fontSize: 12,
-                                          letterSpacing: 4,
-                                          fontWeight: FontWeight.bold,
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          alignment: Alignment.centerLeft,
+                                          child: Text(
+                                            'NEON ARCADE',
+                                            style: TextStyle(
+                                              color: Colors.cyanAccent.withValues(alpha: 0.9),
+                                              fontSize: 12,
+                                              letterSpacing: 4,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      const Text(
-                                        'STUDIO',
-                                        style: TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 34,
-                                          fontWeight: FontWeight.w900,
-                                          letterSpacing: -0.5,
+                                        const SizedBox(height: 4),
+                                        const FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          alignment: Alignment.centerLeft,
+                                          child: Text(
+                                            'STUDIO',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 34,
+                                              fontWeight: FontWeight.w900,
+                                              letterSpacing: -0.5,
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
+                                  const SizedBox(width: 8),
                                   Row(
+                                    mainAxisSize: MainAxisSize.min,
                                     children: [
                                       IconButton(
                                         icon: const Icon(Icons.settings_rounded, color: Colors.white70),
@@ -797,12 +838,120 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
 
                               const SizedBox(height: 16),
 
+                              if (studioConfig.announcement.isNotEmpty) ...[
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 14, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: Colors.purpleAccent
+                                        .withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                        color: Colors.purpleAccent
+                                            .withValues(alpha: 0.6)),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.campaign_rounded,
+                                          color: Colors.purpleAccent, size: 18),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          studioConfig.announcement,
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+
+                              if (studioConfig.maintenanceMode && !isAdmin) ...[
+                                Container(
+                                  width: double.infinity,
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 14, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: Colors.orangeAccent
+                                        .withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                        color: Colors.orangeAccent
+                                            .withValues(alpha: 0.6)),
+                                  ),
+                                  child: const Row(
+                                    children: [
+                                      Icon(Icons.build_rounded,
+                                          color: Colors.orangeAccent, size: 18),
+                                      SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          'Studio is under brief maintenance.',
+                                          style: TextStyle(
+                                            color: Colors.orangeAccent,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+
+                              if (isAdmin) ...[
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: ElevatedButton.icon(
+                                    onPressed: _openAdminDashboard,
+                                    icon: const Icon(
+                                      Icons.admin_panel_settings_rounded,
+                                      color: Colors.black,
+                                      size: 20,
+                                    ),
+                                    label: const Text(
+                                      'ADMIN DASHBOARD',
+                                      style: TextStyle(
+                                        color: Colors.black,
+                                        fontWeight: FontWeight.w900,
+                                        letterSpacing: 1.5,
+                                      ),
+                                    ),
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: Colors.amberAccent,
+                                      padding: const EdgeInsets.symmetric(
+                                          vertical: 14),
+                                      shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(14)),
+                                      elevation: 8,
+                                      shadowColor: Colors.amberAccent
+                                          .withValues(alpha: 0.45),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                              ],
+
                               // Quick Play Button + Categories
                               Row(
                                 children: [
                                   Expanded(
                                     child: ElevatedButton.icon(
-                                      onPressed: () => _quickPlay(allGames),
+                                      onPressed: () => _quickPlay(
+                                        allGames,
+                                        isBanned: isBanned,
+                                        isMaintenance:
+                                            studioConfig.maintenanceMode,
+                                        isAdmin: isAdmin,
+                                      ),
                                       icon: const Icon(Icons.flash_on_rounded, color: Colors.black, size: 20),
                                       label: const Text(
                                         'QUICK PLAY',
@@ -892,6 +1041,15 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                             return GameCard(
                               game: game,
                               bestScore: best,
+                              onTap: () {
+                                SettingsManager().triggerLightHaptic();
+                                _launchGame(
+                                  game,
+                                  isBanned: isBanned,
+                                  isMaintenance: studioConfig.maintenanceMode,
+                                  isAdmin: isAdmin,
+                                );
+                              },
                               onLeaderboardTap: () {
                                 _showLeaderboard(context, game);
                               },
@@ -924,6 +1082,10 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                 ),
               ),
             );
+                  },
+                );
+              },
+            );
           },
         );
       },
@@ -934,12 +1096,14 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
 class GameCard extends StatelessWidget {
   final GameMetadata game;
   final int bestScore;
+  final VoidCallback? onTap;
   final VoidCallback onLeaderboardTap;
 
   const GameCard({
     super.key,
     required this.game,
     required this.bestScore,
+    this.onTap,
     required this.onLeaderboardTap,
   });
 
@@ -994,13 +1158,14 @@ class GameCard extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        onTap: () {
-          SettingsManager().triggerLightHaptic();
-          Navigator.push(
-            context,
-            MaterialPageRoute(builder: (context) => game.gameWidget),
-          );
-        },
+        onTap: onTap ??
+            () {
+              SettingsManager().triggerLightHaptic();
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => game.gameWidget),
+              );
+            },
         borderRadius: BorderRadius.circular(20),
         splashColor: game.themeColor.withValues(alpha: 0.2),
         highlightColor: game.themeColor.withValues(alpha: 0.1),
