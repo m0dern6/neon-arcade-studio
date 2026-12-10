@@ -49,6 +49,10 @@ jobs:
           KEY_PROPERTIES: ${{ secrets.KEY_PROPERTIES }}
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           FIREBASE_OPTIONS_DART: ${{ secrets.FIREBASE_OPTIONS_DART }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          PLAY_STORE_JSON_KEY: ${{ secrets.PLAY_STORE_JSON_KEY }}
         run: |
           # Restore firebase_options.dart if provided as secret
           if [ -n "$FIREBASE_OPTIONS_DART" ]; then
@@ -70,11 +74,19 @@ jobs:
             echo "$KEY_PROPERTIES" > android/key.properties
           else
             cat <<EOF > android/key.properties
-          storePassword=${{ secrets.STORE_PASSWORD || 'neonarcadestudio123' }}
-          keyPassword=${{ secrets.KEY_PASSWORD || 'neonarcadestudio123' }}
-          keyAlias=${{ secrets.KEY_ALIAS || 'neon_arcade_studio_key' }}
+          storePassword=${STORE_PASSWORD:-neonarcadestudio123}
+          keyPassword=${KEY_PASSWORD:-neonarcadestudio123}
+          keyAlias=${KEY_ALIAS:-neon_arcade_studio_key}
           storeFile=neon_arcade_studio.jks
           EOF
+          fi
+
+          # Persist boolean flag for downstream step `if:` (secrets context is disallowed in `if:`)
+          if [ -n "$PLAY_STORE_JSON_KEY" ]; then
+            echo "HAS_PLAY_STORE_KEY=true" >> "$GITHUB_ENV"
+          else
+            echo "HAS_PLAY_STORE_KEY=false" >> "$GITHUB_ENV"
+            echo "::warning::PLAY_STORE_JSON_KEY secret is not set; skipping Google Play upload."
           fi
 
       - name: Install Dependencies
@@ -94,7 +106,7 @@ jobs:
           if-no-files-found: error
 
       - name: Deploy to Google Play
-        if: ${{ secrets.PLAY_STORE_JSON_KEY != '' }}
+        if: ${{ env.HAS_PLAY_STORE_KEY == 'true' }}
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_JSON_KEY }}
