@@ -15,7 +15,7 @@ class SplashScreen extends StatefulWidget {
 class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderStateMixin {
   double _progress = 0.0;
   String _statusText = "INITIALIZING CORE...";
-  String _versionText = "BUILD: 1.0.1+9";
+  String _versionText = "BUILD: 1.1.0+10";
   bool _isUpdateRequired = false;
   late AnimationController _pulseController;
   final String _playStoreWebUrl = "https://play.google.com/store/apps/details?id=com.neon.arcade.studio";
@@ -66,7 +66,7 @@ class _SplashScreenState extends State<SplashScreen> with SingleTickerProviderSt
       }
       int currentBuild = int.tryParse(info.buildNumber) ?? 0;
       
-      const int latestRemoteBuild = 9; 
+      const int latestRemoteBuild = 10; 
       if (currentBuild < latestRemoteBuild) {
         if (latestRemoteBuild - currentBuild > 5) {
           _isUpdateRequired = true;
