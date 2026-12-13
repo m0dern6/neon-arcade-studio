@@ -3,6 +3,8 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -19,10 +21,13 @@ import '../game/pulse_runner.dart';
 import '../game/hyper_tap.dart';
 import '../game/neon_bounce.dart';
 import '../providers/app_providers.dart';
+import '../services/ad_service.dart';
 import '../services/auth_service.dart';
 import '../services/database_service.dart';
 import '../services/settings_manager.dart';
 import '../services/telemetry_service.dart';
+import '../widgets/neon_banner_ad.dart';
+import '../widgets/neon_grid_native_ad.dart';
 import 'admin_dashboard.dart';
 
 class StudioHomeScreen extends ConsumerStatefulWidget {
@@ -248,93 +253,346 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
     );
   }
 
+  bool _isExitDialogOpen = false;
+
+  Future<void> _showExitConfirmationDialog() async {
+    if (_isExitDialogOpen || !mounted) return;
+    _isExitDialogOpen = true;
+    SettingsManager().triggerLightHaptic();
+
+    bool shouldExit = false;
+    try {
+      final result = await showDialog<bool>(
+        context: context,
+        barrierColor: Colors.black.withValues(alpha: 0.72),
+        builder: (dialogContext) => Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 28),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 340),
+            child: Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: const Color(0xFF13133A).withValues(alpha: 0.97),
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: Colors.cyanAccent.withValues(alpha: 0.55),
+                  width: 1.8,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.cyanAccent.withValues(alpha: 0.22),
+                    blurRadius: 24,
+                    spreadRadius: 2,
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.amberAccent.withValues(alpha: 0.14),
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: Colors.amberAccent.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.power_settings_new_rounded,
+                      color: Colors.amberAccent,
+                      size: 30,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      'EXIT STUDIO?',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 3,
+                        shadows: [
+                          Shadow(color: Colors.cyanAccent, blurRadius: 10),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Ready to leave Neon Arcade Studio?',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 22),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () {
+                            SettingsManager().triggerLightHaptic();
+                            Navigator.of(dialogContext).pop(false);
+                          },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.cyanAccent,
+                            backgroundColor:
+                                Colors.cyanAccent.withValues(alpha: 0.08),
+                            side: BorderSide(
+                              color: Colors.cyanAccent.withValues(alpha: 0.65),
+                              width: 1.5,
+                            ),
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'CANCEL',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 1.6,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: () {
+                            SettingsManager().triggerMediumHaptic();
+                            Navigator.of(dialogContext).pop(true);
+                          },
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.amberAccent,
+                            foregroundColor: Colors.black,
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            elevation: 6,
+                            shadowColor:
+                                Colors.amberAccent.withValues(alpha: 0.45),
+                          ),
+                          child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'EXIT',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 1.6,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      shouldExit = result ?? false;
+    } finally {
+      _isExitDialogOpen = false;
+    }
+
+    if (shouldExit && mounted) {
+      unawaited(TelemetryService.instance.onAppLifecycleChanged(false));
+      await SystemNavigator.pop();
+    }
+  }
+
   void _showSettingsModal() {
     SettingsManager().triggerLightHaptic();
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF13133A),
+      isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
       ),
-      builder: (context) => Consumer(
-        builder: (context, ref, _) {
+      builder: (sheetContext) => Consumer(
+        builder: (sheetContext, ref, _) {
           final isMusic = ref.watch(musicEnabledProvider);
           final isSfx = ref.watch(sfxEnabledProvider);
           final isHaptics = ref.watch(hapticsEnabledProvider);
           final graphics = ref.watch(graphicsQualityProvider);
 
-          return Padding(
-            padding: const EdgeInsets.all(24.0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text(
-                      'STUDIO SETTINGS',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 3,
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 24, 24, 14),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Expanded(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'STUDIO SETTINGS',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 3,
+                                ),
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.close_rounded,
+                              color: Colors.white70,
+                            ),
+                            onPressed: () => Navigator.pop(sheetContext),
+                          ),
+                        ],
                       ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close_rounded, color: Colors.white70),
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                _buildSettingTile(
-                  icon: isMusic ? Icons.music_note_rounded : Icons.music_off_rounded,
-                  color: Colors.pinkAccent,
-                  title: 'Music Soundtrack',
-                  subtitle: isMusic ? 'ENABLED' : 'DISABLED',
-                  value: isMusic,
-                  onChanged: (v) => ref.read(musicEnabledProvider.notifier).set(v),
-                ),
-                _buildSettingTile(
-                  icon: isSfx ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                  color: Colors.cyanAccent,
-                  title: 'Sound Effects',
-                  subtitle: isSfx ? 'ENABLED' : 'DISABLED',
-                  value: isSfx,
-                  onChanged: (v) => ref.read(sfxEnabledProvider.notifier).set(v),
-                ),
-                _buildSettingTile(
-                  icon: isHaptics ? Icons.vibration_rounded : Icons.smartphone_rounded,
-                  color: Colors.tealAccent,
-                  title: 'Haptic Feedback',
-                  subtitle: isHaptics ? 'VIBRATIONS ON' : 'VIBRATIONS OFF',
-                  value: isHaptics,
-                  onChanged: (v) => ref.read(hapticsEnabledProvider.notifier).set(v),
-                ),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.orangeAccent.withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(Icons.speed_rounded, color: Colors.orangeAccent, size: 22),
+                      const SizedBox(height: 16),
+                      _buildSettingTile(
+                        icon: isMusic
+                            ? Icons.music_note_rounded
+                            : Icons.music_off_rounded,
+                        color: Colors.pinkAccent,
+                        title: 'Music Soundtrack',
+                        subtitle: isMusic ? 'ENABLED' : 'DISABLED',
+                        value: isMusic,
+                        onChanged: (v) =>
+                            ref.read(musicEnabledProvider.notifier).set(v),
+                      ),
+                      _buildSettingTile(
+                        icon: isSfx
+                            ? Icons.volume_up_rounded
+                            : Icons.volume_off_rounded,
+                        color: Colors.cyanAccent,
+                        title: 'Sound Effects',
+                        subtitle: isSfx ? 'ENABLED' : 'DISABLED',
+                        value: isSfx,
+                        onChanged: (v) =>
+                            ref.read(sfxEnabledProvider.notifier).set(v),
+                      ),
+                      _buildSettingTile(
+                        icon: isHaptics
+                            ? Icons.vibration_rounded
+                            : Icons.smartphone_rounded,
+                        color: Colors.tealAccent,
+                        title: 'Haptic Feedback',
+                        subtitle: isHaptics ? 'VIBRATIONS ON' : 'VIBRATIONS OFF',
+                        value: isHaptics,
+                        onChanged: (v) =>
+                            ref.read(hapticsEnabledProvider.notifier).set(v),
+                      ),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: Colors.orangeAccent.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(
+                            Icons.speed_rounded,
+                            color: Colors.orangeAccent,
+                            size: 22,
+                          ),
+                        ),
+                        title: const Text(
+                          'Graphics Quality',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 14,
+                          ),
+                        ),
+                        subtitle: Text(
+                          graphics.name.toUpperCase(),
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.5),
+                            fontSize: 12,
+                          ),
+                        ),
+                        trailing: TextButton(
+                          onPressed: () => ref
+                              .read(graphicsQualityProvider.notifier)
+                              .cycle(),
+                          child: const Text(
+                            'CHANGE',
+                            style: TextStyle(
+                              color: Colors.orangeAccent,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 1.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Divider(
+                        color: Colors.white.withValues(alpha: 0.1),
+                        height: 1,
+                      ),
+                      const SizedBox(height: 16),
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          onPressed: () {
+                            Navigator.pop(sheetContext);
+                            _showExitConfirmationDialog();
+                          },
+                          icon: const Icon(
+                            Icons.power_settings_new_rounded,
+                            size: 18,
+                          ),
+                          label: const Text(
+                            'EXIT GAME',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.8,
+                              fontSize: 13,
+                            ),
+                          ),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.amberAccent,
+                            backgroundColor:
+                                Colors.amberAccent.withValues(alpha: 0.10),
+                            side: BorderSide(
+                              color: Colors.amberAccent.withValues(alpha: 0.55),
+                              width: 1.4,
+                            ),
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  title: const Text('Graphics Quality', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-                  subtitle: Text(graphics.name.toUpperCase(), style: TextStyle(color: Colors.white.withValues(alpha: 0.5), fontSize: 12)),
-                  trailing: TextButton(
-                    onPressed: () => ref.read(graphicsQualityProvider.notifier).cycle(),
-                    child: Text(
-                      'CHANGE',
-                      style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, letterSpacing: 1.5),
-                    ),
-                  ),
                 ),
-                const SizedBox(height: 12),
-              ],
-            ),
+              ),
+              const NeonBannerAd(
+                placement: AdPlacement.settingsModal,
+                backgroundColor: Color(0xFF0D0D2B),
+              ),
+            ],
           );
         },
       ),
@@ -681,7 +939,17 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                     final (rankTitle, rankProgress, nextTarget) =
                         _calculateCyberRank(totalScore);
 
-            return Scaffold(
+            return PopScope(
+              canPop: false,
+              onPopInvokedWithResult: (didPop, result) {
+                if (didPop) return;
+                _showExitConfirmationDialog();
+              },
+              child: Scaffold(
+              bottomNavigationBar: const NeonBannerAd(
+                placement: AdPlacement.studioHome,
+                backgroundColor: Color(0xFF07071A),
+              ),
               body: Container(
                 decoration: const BoxDecoration(
                   gradient: LinearGradient(
@@ -695,7 +963,9 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                   ),
                 ),
                 child: SafeArea(
+                  bottom: false,
                   child: CustomScrollView(
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(3000),
                     slivers: [
                       // Header
                       SliverToBoxAdapter(
@@ -784,21 +1054,30 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                                     Row(
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Row(
-                                          children: [
-                                            const Icon(Icons.military_tech_rounded, color: Colors.cyanAccent, size: 22),
-                                            const SizedBox(width: 8),
-                                            Text(
-                                              rankTitle,
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 14,
-                                                fontWeight: FontWeight.w900,
-                                                letterSpacing: 1.5,
+                                        Expanded(
+                                          child: Row(
+                                            children: [
+                                              const Icon(Icons.military_tech_rounded, color: Colors.cyanAccent, size: 22),
+                                              const SizedBox(width: 8),
+                                              Flexible(
+                                                child: FittedBox(
+                                                  fit: BoxFit.scaleDown,
+                                                  alignment: Alignment.centerLeft,
+                                                  child: Text(
+                                                    rankTitle,
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 14,
+                                                      fontWeight: FontWeight.w900,
+                                                      letterSpacing: 1.5,
+                                                    ),
+                                                  ),
+                                                ),
                                               ),
-                                            ),
-                                          ],
+                                            ],
+                                          ),
                                         ),
+                                        const SizedBox(width: 8),
                                         Text(
                                           'TOTAL XP: $totalScore',
                                           style: const TextStyle(
@@ -1036,28 +1315,40 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                             context,
                             index,
                           ) {
+                            if (index == filteredGames.length) {
+                              return const NeonGridNativeAd();
+                            }
                             final game = filteredGames[index];
                             final best = bestScores[game.id] ?? 0;
-                            return GameCard(
-                              game: game,
-                              bestScore: best,
-                              onTap: () {
-                                SettingsManager().triggerLightHaptic();
-                                _launchGame(
-                                  game,
-                                  isBanned: isBanned,
-                                  isMaintenance: studioConfig.maintenanceMode,
-                                  isAdmin: isAdmin,
-                                );
-                              },
-                              onLeaderboardTap: () {
-                                _showLeaderboard(context, game);
-                              },
-                            )
-                                .animate(delay: (60 * index).ms)
-                                .fadeIn(duration: 400.ms)
-                                .scaleXY(begin: 0.9, curve: Curves.easeOut);
-                          }, childCount: filteredGames.length),
+                            return _KeepAliveGridItem(
+                              key: ValueKey('grid_game_${game.id}'),
+                              child: GameCard(
+                                game: game,
+                                bestScore: best,
+                                onTap: () {
+                                  SettingsManager().triggerLightHaptic();
+                                  _launchGame(
+                                    game,
+                                    isBanned: isBanned,
+                                    isMaintenance: studioConfig.maintenanceMode,
+                                    isAdmin: isAdmin,
+                                  );
+                                },
+                                onLeaderboardTap: () {
+                                  _showLeaderboard(context, game);
+                                },
+                              )
+                                  .animate(delay: (60 * index).ms)
+                                  .fadeIn(duration: 400.ms)
+                                  .scaleXY(begin: 0.9, curve: Curves.easeOut),
+                            );
+                          },
+                            childCount: filteredGames.length +
+                                ((AdService.instance.isMobileAdsSupported ||
+                                        AdService.instance.showTestPlaceholder)
+                                    ? 1
+                                    : 0),
+                          ),
                         ),
                       ),
 
@@ -1081,6 +1372,7 @@ class _StudioHomeScreenState extends ConsumerState<StudioHomeScreen> {
                   ),
                 ),
               ),
+            ),
             );
                   },
                 );
@@ -1304,5 +1596,26 @@ class GameCard extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+class _KeepAliveGridItem extends StatefulWidget {
+  final Widget child;
+
+  const _KeepAliveGridItem({super.key, required this.child});
+
+  @override
+  State<_KeepAliveGridItem> createState() => _KeepAliveGridItemState();
+}
+
+class _KeepAliveGridItemState extends State<_KeepAliveGridItem>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
 }
