@@ -49,3 +49,6 @@ android/app/google-services.json
 lib/firebase_options.dart
 android/key.properties
 *.jks
+
+# Hosted locally via Firebase CLI; not needed in GitHub builds
+public/app-ads.txt
