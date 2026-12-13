@@ -390,6 +390,22 @@ void main() {
         isFalse,
       );
     });
+
+    test('computeServeVelocity serves toward AI side cleanly after center reset', () {
+      final velRight = PixelPongGame.computeServeVelocity(
+        speed: 450,
+        angle: 0.25,
+      );
+      expect(velRight.dx, greaterThan(0));
+      expect(velRight.distance, closeTo(450, 1e-6));
+
+      final velAngled = PixelPongGame.computeServeVelocity(
+        speed: 450,
+        angle: -0.25,
+      );
+      expect(velAngled.dx, greaterThan(0));
+      expect(velAngled.dy, lessThan(0));
+    });
   });
 
   group('PulseRunner mechanics', () {

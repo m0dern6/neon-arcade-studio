@@ -58,6 +58,20 @@ class PixelPongGame extends ConsumerStatefulWidget {
         nextBallPos.dy <= paddleCenterY + paddleHeight / 2 + ballRadius;
   }
 
+  /// Computes serve velocity from center court.
+  ///
+  /// Defaults to serving right (`dx > 0`) toward the AI from a centered reset
+  /// court, matching initial game launch.
+  @visibleForTesting
+  static Offset computeServeVelocity({
+    required double speed,
+    required double angle,
+    bool towardPlayer = false,
+  }) {
+    final horizontal = speed * cos(angle).abs();
+    return Offset(towardPlayer ? -horizontal : horizontal, speed * sin(angle));
+  }
+
   @override
   ConsumerState<PixelPongGame> createState() => _PixelPongGameState();
 }
@@ -121,25 +135,26 @@ class _PixelPongGameState extends ConsumerState<PixelPongGame>
     initArcadeLoop();
   }
 
-  void _serveBall({required double speed}) {
-    final double serveY = _screenHeight / 2 +
-        (_random.nextDouble() - 0.5) * (_screenHeight * 0.24);
-    _ballPos = Offset(
-      _screenWidth / 2,
-      serveY.clamp(_ballSize * 3, max(_ballSize * 3, _screenHeight - _ballSize * 3)),
-    );
+  void _resetPositionsAndServe() {
+    _speed = _baseSpeed;
+    if (_screenHeight > _paddleHeight) {
+      _playerY = _screenHeight / 2;
+      _aiY = _screenHeight / 2;
+    }
+    _ballPos = Offset(_screenWidth / 2, _screenHeight / 2);
     double angle = (_random.nextDouble() - 0.5) * (pi / 4.2);
     if (angle.abs() < 0.08) angle = angle >= 0 ? 0.14 : -0.14;
-    _ballVel = Offset(speed * cos(angle).abs(), speed * sin(angle));
+    _ballVel = PixelPongGame.computeServeVelocity(
+      speed: _speed,
+      angle: angle,
+      towardPlayer: false,
+    );
   }
 
   void _startGame() {
     _goalTimer?.cancel();
     _isGoalAlert.value = false;
-    _speed = _baseSpeed;
-    _playerY = _screenHeight / 2;
-    _aiY = _screenHeight / 2;
-    _serveBall(speed: _speed);
+    _resetPositionsAndServe();
     beginGameLoop();
   }
 
@@ -223,8 +238,13 @@ class _PixelPongGameState extends ConsumerState<PixelPongGame>
         break;
       }
 
-      // Ball passed player → GAME OVER
+      // Ball passed player → GAME OVER (reset court behind overlay like initial launch)
       if (_ballPos.dx < -_ballSize) {
+        if (_screenHeight > _paddleHeight) {
+          _playerY = _screenHeight / 2;
+          _aiY = _screenHeight / 2;
+        }
+        _ballPos = Offset(_screenWidth / 2, _screenHeight / 2);
         triggerGameOver();
         break;
       }
@@ -242,9 +262,8 @@ class _PixelPongGameState extends ConsumerState<PixelPongGame>
     AudioManager().playSfx('start.mp3');
     SettingsManager().triggerMediumHaptic();
 
-    // Serve ball toward AI
-    _speed = (_baseSpeed + (scoreNotifier.value * 1.5)).clamp(_baseSpeed, 900.0);
-    _serveBall(speed: _speed);
+    // Reset both bars, ball, and serve pace just like opening a fresh round
+    _resetPositionsAndServe();
   }
 
   void _handleDragDelta(double deltaY) {
