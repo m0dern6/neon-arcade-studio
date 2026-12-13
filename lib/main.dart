@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'screens/splash_screen.dart';
+import 'services/ad_service.dart';
 import 'services/database_service.dart';
 import 'services/settings_manager.dart';
 import 'services/telemetry_service.dart';
@@ -31,6 +32,7 @@ void main() async {
   );
   await DatabaseService.initializeSync();
   await SettingsManager().init();
+  unawaited(AdService.instance.ensureInitialized());
   unawaited(TelemetryService.instance.initOnAppLaunch());
   runApp(const ProviderScope(child: NeonApp()));
 }

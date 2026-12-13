@@ -2,9 +2,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/app_providers.dart';
+import '../services/ad_service.dart';
 import '../services/database_service.dart';
 import '../services/settings_manager.dart';
 import '../services/telemetry_service.dart';
+import '../widgets/neon_banner_ad.dart';
 import '../widgets/pause_overlay.dart';
 import 'audio_manager.dart';
 
@@ -276,84 +278,228 @@ mixin ArcadeGameMixin<T extends ConsumerStatefulWidget>
     final isHapticsEnabled = ref.watch(hapticsEnabledProvider);
 
     return ListenableBuilder(
-      listenable: Listenable.merge([isPausedNotifier, showPauseMenuNotifier]),
+      listenable: Listenable.merge([
+        isStartedNotifier,
+        isPausedNotifier,
+        showPauseMenuNotifier,
+        isGameOverNotifier,
+      ]),
       builder: (context, _) {
-        if (!isPausedNotifier.value) return const SizedBox.shrink();
-        if (showPauseMenuNotifier.value) {
-          return PauseOverlay(
-            onResume: resumeGame,
-            onHome: () => Navigator.pop(context),
-            onToggleMusic: () =>
-                ref.read(musicEnabledProvider.notifier).toggle(),
-            onToggleSfx: () => ref.read(sfxEnabledProvider.notifier).toggle(),
-            onToggleHaptics: () =>
-                ref.read(hapticsEnabledProvider.notifier).toggle(),
-            onToggleGraphics: () =>
-                ref.read(graphicsQualityProvider.notifier).cycle(),
-            isMusicEnabled: isMusicEnabled,
-            isSfxEnabled: isSfxEnabled,
-            isHapticsEnabled: isHapticsEnabled,
-            graphicsQuality: graphicsQuality,
+        final isStarted = isStartedNotifier.value;
+        final isPaused = isPausedNotifier.value;
+        final showMenu = showPauseMenuNotifier.value;
+        final isGameOver = isGameOverNotifier.value;
+
+        // Remove all ads during active gameplay ("when play, remove them").
+        if (isStarted && !isPaused && !isGameOver) {
+          return const SizedBox.shrink();
+        }
+
+        // Full Pause Menu (opened via MENU button): PauseOverlay above slim bottom banner.
+        if (isPaused && showMenu) {
+          return Column(
+            children: [
+              Expanded(
+                child: PauseOverlay(
+                  onResume: resumeGame,
+                  onHome: () => Navigator.pop(context),
+                  onToggleMusic: () =>
+                      ref.read(musicEnabledProvider.notifier).toggle(),
+                  onToggleSfx: () =>
+                      ref.read(sfxEnabledProvider.notifier).toggle(),
+                  onToggleHaptics: () =>
+                      ref.read(hapticsEnabledProvider.notifier).toggle(),
+                  onToggleGraphics: () =>
+                      ref.read(graphicsQualityProvider.notifier).cycle(),
+                  isMusicEnabled: isMusicEnabled,
+                  isSfxEnabled: isSfxEnabled,
+                  isHapticsEnabled: isHapticsEnabled,
+                  graphicsQuality: graphicsQuality,
+                ),
+              ),
+              const NeonBannerAd(
+                placement: AdPlacement.pauseMenuBottom,
+                backgroundColor: Colors.black,
+              ),
+            ],
           );
         }
 
-        // Compact 3-option horizontal pause bar: Resume, Menu, Exit
-        return Container(
-          color: Colors.black.withValues(alpha: 0.48),
-          child: Center(
-            child: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 20),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-              decoration: BoxDecoration(
-                color: const Color(0xFF13133A).withValues(alpha: 0.96),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: Colors.cyanAccent.withValues(alpha: 0.6),
-                  width: 1.8,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.cyanAccent.withValues(alpha: 0.25),
-                    blurRadius: 18,
-                  ),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
+        final mediaPadding = MediaQuery.paddingOf(context);
+        final double topHudEnd =
+            mediaPadding.top > 32 ? mediaPadding.top + 88.0 : 126.0;
+        final double bottomSafe = mediaPadding.bottom;
+
+        // Quick Pause (3-option horizontal box) stays strictly centered while top
+        // & bottom banners render inside their Stack slots without shifting the box.
+        if (isPaused) {
+          return LayoutBuilder(
+            builder: (context, constraints) {
+              final height = constraints.maxHeight;
+              final centerY = height / 2.0;
+              final double pauseBoxHalfHeight = 60.0;
+              const double bannerHeight = 64.0;
+
+              final double topBoxEdge = centerY - pauseBoxHalfHeight;
+              final double bottomBoxEdge = centerY + pauseBoxHalfHeight;
+              final double availableTop = topBoxEdge - topHudEnd;
+              final double availableBottom =
+                  (height - bottomSafe - 16.0) - bottomBoxEdge;
+
+              final bool showTopBanner = availableTop >= bannerHeight + 4.0;
+              final double topAdY =
+                  topHudEnd + (availableTop - bannerHeight) / 2.0;
+
+              final bool showBottomBanner =
+                  availableBottom >= bannerHeight + 4.0;
+              final double bottomAdOffset =
+                  bottomSafe + 16.0 + (availableBottom - bannerHeight) / 2.0;
+
+              return Stack(
+                fit: StackFit.expand,
                 children: [
-                  _QuickPauseAction(
-                    icon: Icons.play_arrow_rounded,
-                    label: 'RESUME',
-                    color: Colors.cyanAccent,
-                    onTap: () {
-                      SettingsManager().triggerLightHaptic();
-                      resumeGame();
-                    },
+                  Container(
+                    color: Colors.black.withValues(alpha: 0.48),
+                    child: Center(
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 20),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 14,
+                        ),
+                        decoration: BoxDecoration(
+                          color:
+                              const Color(0xFF13133A).withValues(alpha: 0.96),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: Colors.cyanAccent.withValues(alpha: 0.6),
+                            width: 1.8,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.cyanAccent.withValues(alpha: 0.25),
+                              blurRadius: 18,
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _QuickPauseAction(
+                              icon: Icons.play_arrow_rounded,
+                              label: 'RESUME',
+                              color: Colors.cyanAccent,
+                              onTap: () {
+                                SettingsManager().triggerLightHaptic();
+                                resumeGame();
+                              },
+                            ),
+                            const SizedBox(width: 10),
+                            _QuickPauseAction(
+                              icon: Icons.menu_rounded,
+                              label: 'MENU',
+                              color: Colors.purpleAccent,
+                              onTap: () {
+                                SettingsManager().triggerLightHaptic();
+                                showPauseMenuNotifier.value = true;
+                              },
+                            ),
+                            const SizedBox(width: 10),
+                            _QuickPauseAction(
+                              icon: Icons.exit_to_app_rounded,
+                              label: 'EXIT',
+                              color: Colors.amberAccent,
+                              onTap: () {
+                                SettingsManager().triggerLightHaptic();
+                                Navigator.pop(context);
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
-                  const SizedBox(width: 10),
-                  _QuickPauseAction(
-                    icon: Icons.menu_rounded,
-                    label: 'MENU',
-                    color: Colors.purpleAccent,
-                    onTap: () {
-                      SettingsManager().triggerLightHaptic();
-                      showPauseMenuNotifier.value = true;
-                    },
-                  ),
-                  const SizedBox(width: 10),
-                  _QuickPauseAction(
-                    icon: Icons.exit_to_app_rounded,
-                    label: 'EXIT',
-                    color: Colors.amberAccent,
-                    onTap: () {
-                      SettingsManager().triggerLightHaptic();
-                      Navigator.pop(context);
-                    },
-                  ),
+                  if (showTopBanner)
+                    Positioned(
+                      top: topAdY,
+                      left: 0,
+                      right: 0,
+                      child: const NeonBannerAd(
+                        placement: AdPlacement.gameTop,
+                        useSafeAreaBottom: false,
+                      ),
+                    ),
+                  if (showBottomBanner)
+                    Positioned(
+                      bottom: bottomAdOffset,
+                      left: 0,
+                      right: 0,
+                      child: const NeonBannerAd(
+                        placement: AdPlacement.gameBottom,
+                        useSafeAreaBottom: false,
+                      ),
+                    ),
                 ],
-              ),
-            ),
-          ),
+              );
+            },
+          );
+        }
+
+        // Start & Game Over overlays: keep the game's centered card clickable in
+        // the middle while showing non-intrusive top & bottom banners when clear.
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final height = constraints.maxHeight;
+            final centerY = height / 2.0;
+            const double cardHalfHeight = 165.0;
+            const double bannerHeight = 64.0;
+
+            final double topCardEdge = centerY - cardHalfHeight;
+            final double bottomCardEdge = centerY + cardHalfHeight;
+            final double availableTop = topCardEdge - topHudEnd;
+            final double availableBottom =
+                (height - bottomSafe - 12.0) - bottomCardEdge;
+
+            final bool showTopBanner = availableTop >= bannerHeight + 6.0;
+            final double topAdY =
+                topHudEnd + (availableTop - bannerHeight) / 2.0;
+
+            final bool showBottomBanner =
+                availableBottom >= bannerHeight + 6.0;
+            final double bottomAdOffset = bottomSafe +
+                12.0 +
+                ((availableBottom - bannerHeight) / 2.0)
+                    .clamp(0.0, double.infinity);
+
+            if (!showTopBanner && !showBottomBanner) {
+              return const SizedBox.shrink();
+            }
+
+            return Stack(
+              children: [
+                if (showTopBanner)
+                  Positioned(
+                    top: topAdY,
+                    left: 0,
+                    right: 0,
+                    child: const NeonBannerAd(
+                      placement: AdPlacement.gameTop,
+                      useSafeAreaBottom: false,
+                    ),
+                  ),
+                if (showBottomBanner)
+                  Positioned(
+                    bottom: bottomAdOffset,
+                    left: 0,
+                    right: 0,
+                    child: const NeonBannerAd(
+                      placement: AdPlacement.gameBottom,
+                      useSafeAreaBottom: false,
+                    ),
+                  ),
+              ],
+            );
+          },
         );
       },
     );

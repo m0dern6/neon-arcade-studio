@@ -2,7 +2,8 @@
     <application
         android:label="Neon Arcade Studio"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -34,6 +35,10 @@
             android:value="@string/app_id" />
         <meta-data android:name="com.google.android.gms.version"
             android:value="@integer/google_play_services_version"/>
+        <!-- Google AdMob Production App ID (Neon Arcade - Google Play) -->
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="ca-app-pub-1602613381853693~9662828360"/>
     </application>
 
     <!-- Tell Play Store these hardware features are optional so it stops blocking devices -->
